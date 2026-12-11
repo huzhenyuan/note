@@ -1641,12 +1641,12 @@ mod tests {
         assert_eq!(library.read(&recovery).unwrap().text, edited);
 
         let external = library.read(&path).unwrap();
-        let mut permissions = disk.metadata().unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&disk, permissions.clone()).unwrap();
+        let original_permissions = disk.metadata().unwrap().permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&disk, readonly).unwrap();
         let rejected = library.save(&path, &edited, &external.revision);
-        permissions.set_readonly(false);
-        fs::set_permissions(&disk, permissions).unwrap();
+        fs::set_permissions(&disk, original_permissions).unwrap();
         assert!(rejected.unwrap_err().contains("只读"));
         library.save(&path, &edited, &external.revision).unwrap();
         let reopened = Library::open(directory.path().into()).unwrap();
@@ -1706,7 +1706,7 @@ mod tests {
         assert_eq!(versions.len(), 1);
         assert_eq!(reopened.change("snapshot", &path, &versions[0].id).unwrap(), opened.text);
         let current = reopened.read(&path).unwrap();
-        assert_eq!(reopened.save(&path, &text, &current.revision).unwrap(), current.revision);
+        assert_eq!(reopened.save(&path, text, &current.revision).unwrap(), current.revision);
         assert_eq!(reopened.history(&path).unwrap().len(), 1);
         let connection = Connection::open(library.resolve(&path).unwrap()).unwrap();
         let count: u32 = connection

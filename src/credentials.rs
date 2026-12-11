@@ -75,8 +75,7 @@ mod keychain {
         match get_generic_password(SERVICE, &account(path, domain)) {
             Ok(data) => Ok(Some(Zeroizing::new(data))),
             Err(error)
-                if error.code()
-                    == security_framework_sys::base::errSecItemNotFound as i32 =>
+                if error.code() == security_framework_sys::base::errSecItemNotFound =>
             {
                 Ok(None)
             }

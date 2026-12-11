@@ -21,26 +21,6 @@ struct State {
     notified: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn locking_invalidates_previous_verification() {
-        let access = Access::default();
-        let before = access.generation();
-        assert!(access.require(before).is_err());
-        access.login(before).unwrap();
-        assert!(access.require(before).is_ok());
-        assert!(!access.lock_if_idle(Duration::from_secs(60)));
-        assert!(access.lock_if_idle(Duration::ZERO));
-        assert!(access.login(before).is_err());
-        access.login(access.generation()).unwrap();
-        assert!(access.lock());
-        assert!(!access.active());
-    }
-}
-
 impl Access {
     pub fn generation(&self) -> u64 {
         self.0.lock().unwrap().generation
@@ -106,5 +86,25 @@ impl Access {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locking_invalidates_previous_verification() {
+        let access = Access::default();
+        let before = access.generation();
+        assert!(access.require(before).is_err());
+        access.login(before).unwrap();
+        assert!(access.require(before).is_ok());
+        assert!(!access.lock_if_idle(Duration::from_secs(60)));
+        assert!(access.lock_if_idle(Duration::ZERO));
+        assert!(access.login(before).is_err());
+        access.login(access.generation()).unwrap();
+        assert!(access.lock());
+        assert!(!access.active());
     }
 }

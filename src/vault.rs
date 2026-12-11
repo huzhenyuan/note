@@ -364,8 +364,8 @@ impl Vault {
             for n in 1..=9999 {
                 let leaf = if n == 1 { name.to_owned() } else { format!("{n}-{name}") };
                 let target = join(&path, &leaf);
-                if !tree.items.contains_key(&target) {
-                    tree.items.insert(target, Node::new(false, bytes)?);
+                if let std::collections::btree_map::Entry::Vacant(entry) = tree.items.entry(target) {
+                    entry.insert(Node::new(false, bytes)?);
                     return Ok(join(&folder, &leaf));
                 }
             }
