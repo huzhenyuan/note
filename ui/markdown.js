@@ -1,5 +1,6 @@
 import {esc,button,icon,menuRow} from "./common.js";
 import {renderDiagrams} from "./diagrams.js";
+import {typingGroup} from "./edit-history.js";
 
 const ticks=String.fromCharCode(96);
 const eol=/\r\n|\r|\n/g;
@@ -14,6 +15,7 @@ const textKinds=/^(?:h[1-6]|p|ul|ol|task|quote|code)$/;
 const nestingKinds=/^(?:h[1-6]|p|ul|ol|task)$/;
 const indentChars=prefix=>prefix.match(/^[ \t]*/)[0];
 const indentWidth=prefix=>indentChars(prefix).replaceAll("\t","    ").length;
+const inlinePattern=/(!?)\[([^\]\n]+)\]\((<?[^)\n]+>?)\)|\[\[([^\]\n]+)\]\]|(\x60+)([^\x60\n]+)\5|(\*\*|__|~~|\*|_)(?=\S)(.+?)\7/g;
 
 export function markdownLines(raw) {
   const lines=[];
@@ -120,14 +122,47 @@ function safeTarget(url){
   return url;
 }
 
-function inlines(text){
-  const matcher=/(!?)\[([^\]\n]+)\]\((<?[^)\n]+>?)\)|\[\[([^\]\n]+)\]\]|(\x60+)([^\x60\n]+)\5|(\*\*|__|~~|\*|_)(?=\S)(.+?)\7/g;
+function markdownImage(url,label){
+  return '<img class="md-image" data-md-asset="'+esc(url)+'" alt="'+esc(label)+'" draggable="false" tabindex="0" role="button" aria-label="'+esc(label||"图片")+'，预览">';
+}
+
+function activeImages(text){
+  let markup="";
+  for(const [,image,label,target] of text.matchAll(inlinePattern)){
+    if(!image)continue;
+    const url=safeTarget(target.replace(/^<|>$/g,""));
+    if(url&&!/^[a-z]+:/i.test(url))markup+=markdownImage(url,label);
+  }
+  return markup;
+}
+
+function reuseMarkdownImages(current,next){
+  const byPath=new Map();
+  for(const image of current.querySelectorAll("img[data-md-asset]")){
+    const path=image.dataset.mdAsset;
+    if(!byPath.has(path))byPath.set(path,[]);
+    byPath.get(path).push(image);
+  }
+  for(const placeholder of next.querySelectorAll("img[data-md-asset]")){
+    const existing=byPath.get(placeholder.dataset.mdAsset)?.shift();
+    if(!existing)continue;
+    existing.alt=placeholder.alt;
+    existing.setAttribute("aria-label",placeholder.getAttribute("aria-label"));
+    placeholder.replaceWith(existing);
+  }
+}
+
+function inlines(text,interactive=true){
   let cursor=0,html="";
   const part=(offset,content)=>'<span data-md-offset="'+offset+'">'+content+'</span>';
-  for(const match of text.matchAll(matcher)){
+  for(const match of text.matchAll(inlinePattern)){
     if(cursor<match.index)html+=part(cursor,esc(text.slice(cursor,match.index)));
     cursor=match.index+match[0].length;
     const [,image,label,target,wiki,code,codeText,style,styled]=match;
+    if(!interactive&&(wiki||target)){
+      html+=esc(wiki?wiki.split("|").at(-1):label);
+      continue;
+    }
     if(wiki)html+=part(match.index+2+Math.max(0,wiki.lastIndexOf("|")+1),button("md-follow",esc(wiki.split("|").at(-1)),{value:wiki.split("|")[0],cls:"md-link"}));
     else if(code)html+=part(match.index+code.length,"<code>"+esc(codeText)+"</code>");
     else if(style){
@@ -136,12 +171,52 @@ function inlines(text){
     }else{
       const url=safeTarget(target.replace(/^<|>$/g,""));
       if(!url)html+=part(match.index,esc(match[0]));
-      else if(image&&!/^[a-z]+:/i.test(url))html+='<img class="md-image" data-md-asset="'+esc(url)+'" alt="'+esc(label)+'">';
+      else if(image&&!/^[a-z]+:/i.test(url))html+=markdownImage(url,label);
       else if(image)html+='<span class="muted">'+icon("image",14)+" "+esc(label)+"</span>";
       else html+=part(match.index+1,button("md-follow",esc(label),{value:url,cls:"md-link"}));
     }
   }
   return html+(cursor<text.length?part(cursor,esc(text.slice(cursor))):"");
+}
+
+function clipboardEdges(blocks,start,end){
+  function edge(offset,isStart){
+    const block=blocks.find(({from,to})=>isStart?offset>=from&&offset<to:offset>from&&offset<=to);
+    if(!block||block.kind==="code")return null;
+    for(const match of block.text.matchAll(inlinePattern)){
+      const [,image,label,target,wiki,code,codeText,style,styled]=match;
+      if(image||target&&!safeTarget(target.replace(/^<|>$/g,"")))continue;
+      const labelText=wiki?wiki.split("|").at(-1):code?codeText:style?styled:label;
+      const tokenStart=block.from+match.index,tokenEnd=tokenStart+match[0].length;
+      const from=tokenStart+(wiki?2+Math.max(wiki.lastIndexOf("|")+1,0):code?.length??style?.length??1);
+      const to=from+labelText.length;
+      if(isStart?offset>=from&&offset<to:offset>from&&offset<=to)return {tokenStart,tokenEnd,from,to};
+    }
+    return null;
+  }
+  return [edge(start,true),edge(end,false)];
+}
+
+function selectionBounds(blocks,anchor,focus){
+  let start=Math.min(anchor,focus),end=Math.max(anchor,focus);
+  if(start===end)return {start,end};
+  for(const block of blocks){
+    if(!["ol","ul","task"].includes(block.kind))continue;
+    if(start>=block.from&&start<block.to){
+      const [left,right]=clipboardEdges([block],start,end);
+      const startsAtText=start===block.from||(left?.tokenStart===block.from&&start===left.from);
+      const endsAtText=end>=block.to||(right?.tokenEnd===block.to&&end===right.to);
+      if(startsAtText&&endsAtText){start=block.start;end=Math.max(end,block.to);}
+    }
+    if(end===block.from&&start<block.start)end=block.start;
+  }
+  return {start,end};
+}
+
+export function markdownClipboardText(raw,blocks,start,end){
+  ({start,end}=selectionBounds(blocks,start,end));
+  const [left,right]=clipboardEdges(blocks,start,end);
+  return (left?raw.slice(left.tokenStart,left.from):"")+raw.slice(start,end)+(right?raw.slice(right.to,right.tokenEnd):"");
 }
 
 function properties(matter,editable,open) {
@@ -153,12 +228,12 @@ function properties(matter,editable,open) {
     '</details>';
 }
 
-function gridMarkup(block,index,editable) {
+function gridMarkup(block,index,editable,interactive=true) {
   const matrix=block.lines.filter((_,i)=>i!==1).map(line=>tableCells(line.raw));
   const count=matrix[0].length;
   const row=(cells,rowIndex)=>"<tr>"+[...Array(count)].map((_,col)=>{
     const tag=rowIndex===0?"th":"td";
-    const body=editable?'<input data-md-cell="'+index+','+rowIndex+','+col+'" aria-label="表格第 '+(rowIndex+1)+' 行第 '+(col+1)+' 列" value="'+esc(cells[col]?.replace(/\\\|/g,"|")||"")+'">':inlines(cells[col]||"");
+    const body=editable?'<input data-md-cell="'+index+','+rowIndex+','+col+'" aria-label="表格第 '+(rowIndex+1)+' 行第 '+(col+1)+' 列" value="'+esc(cells[col]?.replace(/\\\|/g,"|")||"")+'">':inlines(cells[col]||"",interactive);
     return "<"+tag+">"+body+"</"+tag+">";
   }).join("")+"</tr>";
   return '<div class="md-table"><table><thead>'+row(matrix[0],0)+'</thead><tbody>'+matrix.slice(1).map((cells,i)=>row(cells,i+1)).join("")+
@@ -172,7 +247,7 @@ function blockInput(block,index,spellCheck){
   return block.kind==="code"?'<span class="md-language">'+esc(block.language||"代码")+'</span>'+field:field;
 }
 
-function blockMarkup(block,index,editable,active,folded,spellCheck) {
+function blockMarkup(block,index,{editable,active,folded,spellCheck,interactive=true}={}) {
   const {kind,text="",prefix=""}=block;
   let mark="";
   if(kind==="task")mark='<input class="md-check" type="checkbox" aria-label="完成任务" data-md-check="'+index+'" '+(block.checked?"checked":"")+(editable?"":" disabled")+'>';
@@ -180,17 +255,27 @@ function blockMarkup(block,index,editable,active,folded,spellCheck) {
   if(["ul","ol"].includes(kind))mark='<span class="md-list-marker">'+(kind==="ul"?(depth%8===0?"•":"◦"):esc(prefix.trim()))+'</span>';
   const indent=Math.min(36,depth)*6;
   let body;
-  if(kind==="table")body=gridMarkup(block,index,editable);
+  if(kind==="table")body=gridMarkup(block,index,editable,interactive);
   else if(kind==="hr")body="<hr>";
-  else if(editable&&active)body=blockInput(block,index,spellCheck);
+  else if(editable&&active)body=blockInput(block,index,spellCheck)+(kind==="code"?"":'<div class="md-active-images">'+activeImages(text)+'</div>');
   else if(kind==="code")body='<pre><span class="md-language">'+esc(block.language||"代码")+'</span><code data-md-offset="0">'+esc(text||" ")+'</code></pre>';
-  else body='<div class="md-rendered">'+(inlines(text)||"&nbsp;")+'</div>';
-  if(kind==="code"&&block.language?.split(/\s+/)[0].toLowerCase()==="mermaid"){
+  else body='<div class="md-rendered">'+(inlines(text,interactive)||"&nbsp;")+'</div>';
+  if(interactive&&kind==="code"&&block.language?.split(/\s+/)[0].toLowerCase()==="mermaid"){
     body+='<div class="md-diagram" data-mermaid="'+esc(text)+'" aria-live="polite"></div>';
   }
-  return '<div class="md-block md-kind-'+kind+'" data-md-index="'+index+'" style="--indent:'+indent+'px" '+(folded?"hidden":"")+'>'+
+  return '<div class="md-block md-kind-'+kind+'" '+(interactive?'data-md-index="'+index+'" ':"")+'style="--indent:'+indent+'px" '+(folded?"hidden":"")+'>'+
     (editable?'<div class="md-gutter">'+button("md-plus","＋",{value:index,title:"插入块"})+button("md-block-menu","⋮⋮",{value:index,title:"块操作"})+'</div>':"")+
     mark+'<div class="md-block-content">'+body+'</div></div>';
+}
+
+export function markdownMessage(raw){
+  return parseMarkdown(raw).blocks.map((block,index)=>blockMarkup(block,index,{interactive:false})).join("");
+}
+
+export function markdownHeadingLabel(text){
+  const label=document.createElement("template");
+  label.innerHTML=inlines(text.replace(/[ \t]+#+[ \t]*$/,""),false);
+  return label.content.textContent.trim();
 }
 
 export function markdownView(raw,ui,editable) {
@@ -201,7 +286,7 @@ export function markdownView(raw,ui,editable) {
     '<div id="markdown-blocks" tabindex="-1">'+blocks.map((block,index)=>{
       const headline=/^h([1-6])$/.exec(block.kind);
       if(headline&&level>=Number(headline[1]))level=0;
-      const markup=blockMarkup(block,index,editable,ui.mdActive===index,Boolean(level),ui.spellCheck);
+      const markup=blockMarkup(block,index,{editable,active:ui.mdActive===index,folded:Boolean(level),spellCheck:ui.spellCheck});
       if(headline&&ui.mdFold?.includes(index)&&!level)level=Number(headline[1]);
       return markup;
     }).join("")+'</div></section>';
@@ -307,8 +392,7 @@ function trigger(text){
 
 export function mountMarkdown(root,ui,actions) {
   if(!root)return null;
-  let history=ui.mdHistory??={undo:[],redo:[]};
-  let context=null, lastInput=null, cell=null;
+  let context=null, cell=null, pendingInput=null;
   let selection=null,pointer=null,selectionInput=null,diagramTimer;
   const stage=root.querySelector("#markdown-blocks");
   const pane=root.closest(".pane");
@@ -328,46 +412,175 @@ export function mountMarkdown(root,ui,actions) {
     }
     selectionInput.focus({preventScroll:true});
   }
-  function selectionClasses(){
-    const ordered=selection?[Math.min(selection.start,selection.end),Math.max(selection.start,selection.end)]:null;
-    const data=blocks();
+  function selectionClasses(data){
+    const ordered=selection&&selection.start!==selection.end?[Math.min(selection.start,selection.end),Math.max(selection.start,selection.end)]:null;
+    stage.classList.toggle("md-range-active",Boolean(ordered));
+    data=ordered?(data??blocks()):[];
+    const ranges=[];
     for(const host of stage.children){
       const block=data[Number(host.dataset.mdIndex)];
-      const before=ordered&&block&&block.after>ordered[0]&&block.start<ordered[1];
-      host.classList.toggle("md-block-selected",Boolean(before));
+      const selected=block&&!host.hidden&&block.after>ordered[0]&&block.start<ordered[1];
+      host.classList.toggle("md-block-selected",Boolean(selected));
+      host.classList.toggle("md-break-selected",Boolean(selected&&block.text===""&&block.after>block.end&&ordered[1]>block.end));
+      if(!selected)continue;
+      const from=block.from??block.start;
+      const marker=host.querySelector(".md-list-marker");
+      if(marker&&ordered[0]<from){
+        const range=document.createRange();
+        range.selectNodeContents(marker);
+        ranges.push(range);
+      }
+      const offset=position=>block.kind==="code"?block.text.slice(0,Math.max(0,position-from)).replace(/\r\n?/g,"\n").length:position-from;
+      const start=offset(ordered[0]),end=offset(ordered[1]);
+      for(const segment of host.querySelectorAll("[data-md-offset]")){
+        const walker=document.createTreeWalker(segment,NodeFilter.SHOW_TEXT);
+        let position=Number(segment.dataset.mdOffset),node;
+        while((node=walker.nextNode())){
+          const first=Math.max(0,start-position),last=Math.min(node.length,end-position);
+          if(first<last){
+            const range=document.createRange();
+            range.setStart(node,first);range.setEnd(node,last);
+            ranges.push(range);
+          }
+          position+=node.length;
+        }
+      }
+    }
+    if(CSS.highlights){
+      CSS.highlights.delete("note-markdown-selection");
+      if(ranges.length){
+        const highlight=new Highlight();
+        for(const range of ranges)highlight.add(range);
+        CSS.highlights.set("note-markdown-selection",highlight);
+      }
+    }else{
+      stage.querySelector(".md-selection-overlay")?.remove();
+      if(!ranges.length)return;
+      const origin=stage.getBoundingClientRect(),layer=document.createElement("div");
+      layer.className="md-selection-overlay";
+      layer.setAttribute("aria-hidden","true");
+      for(const range of ranges){
+        for(const rect of range.getClientRects()){
+          const mark=document.createElement("span");
+          Object.assign(mark.style,{left:rect.left-origin.left+"px",top:rect.top-origin.top+"px",width:rect.width+"px",height:rect.height+"px"});
+          layer.append(mark);
+        }
+      }
+      stage.append(layer);
     }
   }
-  function replaceSelection(text){
+  function replaceSelection(text,{clipboard=false}={}){
     const range=selection;
     if(!range)return false;
-    selection=null;lastInput=null;
-    const raw=actions.raw(),start=Math.min(range.start,range.end),end=Math.max(range.start,range.end);
+    selection=null;
+    const raw=actions.raw();
+    let start=Math.min(range.start,range.end),end=Math.max(range.start,range.end),trailing=0;
+    if(clipboard){
+      const [left,right]=clipboardEdges(blocks(),start,end);
+      if(left&&right&&left.tokenStart===right.tokenStart){
+        const prefix=raw.slice(left.tokenStart,left.from),suffix=raw.slice(right.to,right.tokenEnd);
+        if(text.length>=prefix.length+suffix.length&&text.startsWith(prefix)&&text.endsWith(suffix))text=text.slice(prefix.length,-suffix.length);
+        if(!text&&start===left.from&&end===right.to){start=left.tokenStart;end=right.tokenEnd;}
+      }else{
+        if(left){
+          if(start===left.from)start=left.tokenStart;
+          else text=raw.slice(left.to,left.tokenEnd)+text;
+        }
+        if(right){
+          if(end===right.to)end=right.tokenEnd;
+          else{
+            const opening=raw.slice(right.tokenStart,right.from);
+            text+=opening;trailing=opening.length;
+          }
+        }
+      }
+    }
     write(replaceText(raw,start,end,text));
     const next=blocks();
-    const offset=start+text.length;
-    let index=next.findIndex(block=>offset>=block.start&&offset<=block.after);
-    if(index<0)index=next.length-1;
+    const offset=start+text.length-trailing;
+    const index=Math.max(0,next.findLastIndex(block=>block.start<=offset));
     const block=next[index];
     paint(index,[Math.min(blockValue(block)?.length||0,Math.max(0,offset-(block.from??block.start)))]);
     return true;
   }
-  function rawPosition(host,x,y){
-    const index=Number(host?.dataset.mdIndex), block=blocks()[index];
+  function domOffset(host,node,offset,block){
+    const element=node.nodeType===Node.ELEMENT_NODE?node:node.parentElement;
+    const segment=element?.closest("[data-md-offset]");
+    const rendered=host.querySelector(".md-rendered");
+    if(segment&&host.contains(segment)){
+      const range=document.createRange();
+      range.selectNodeContents(segment);range.setEnd(node,offset);
+      const local=Number(segment.dataset.mdOffset)+range.toString().length;
+      return (block.from??block.start)+rawOffset(blockValue(block),block.text,local);
+    }
+    if(!rendered?.contains(node))return null;
+    if(offset===0)return block.from??block.start;
+    if(node===rendered&&offset===rendered.childNodes.length)return block.to??block.end;
+    return null;
+  }
+  function nativeRange(data){
+    const native=document.getSelection();
+    if(!native?.rangeCount||native.isCollapsed)return null;
+    const range=native.getRangeAt(0);
+    const boundary=(node,offset)=>{
+      const host=(node.nodeType===Node.ELEMENT_NODE?node:node.parentElement)?.closest("[data-md-index]");
+      const block=host&&stage.contains(host)?data[Number(host.dataset.mdIndex)]:null;
+      return block&&textKinds.test(block.kind)?domOffset(host,node,offset,block):null;
+    };
+    const start=boundary(range.startContainer,range.startOffset),end=boundary(range.endContainer,range.endOffset);
+    return start!==null&&end!==null&&start<end?selectionBounds(data,start,end):null;
+  }
+  function clipboardRange(data,target){
+    if(target?.matches?.("[data-md-cell],[data-md-check]"))return null;
+    if(target?.matches?.("[data-md-edit]")&&stage.contains(target)&&target.selectionStart!==target.selectionEnd){
+      const block=data[Number(target.dataset.mdEdit)];
+      if(!block)return null;
+      const from=block.from??block.start;
+      const start=from+rawOffset(blockValue(block),block.text,target.selectionStart);
+      const end=from+rawOffset(blockValue(block),block.text,target.selectionEnd);
+      return selectionBounds(data,start,end);
+    }
+    if(selection&&selection.start!==selection.end){
+      return {start:Math.min(selection.start,selection.end),end:Math.max(selection.start,selection.end)};
+    }
+    return nativeRange(data);
+  }
+  function holdClipboardRange(range,target){
+    if(!actions.editable||selection||target?.matches?.("[data-md-edit]"))return;
+    selection=range;
+    document.getSelection()?.removeAllRanges();
+    selectionClasses();focusSelection();
+  }
+  function deleteSelection(){
+    if(!actions.editable)return false;
+    if(!selection||selection.start===selection.end)selection=nativeRange(blocks());
+    if(!selection)return false;
+    document.getSelection()?.removeAllRanges();
+    return replaceSelection("");
+  }
+  function selectAll(){
+    if(!actions.editable)return false;
+    selection={start:blocks()[0]?.start??0,end:actions.raw().length};
+    document.getSelection()?.removeAllRanges();
+    if(stage.querySelector("[data-md-edit]"))paint(null);else selectionClasses();
+    focusSelection();
+    return true;
+  }
+  function rawPosition(host,x,y,data){
+    const index=Number(host?.dataset.mdIndex), block=data[index];
     if(!block)return null;
+    const text=host.querySelector(".md-block-content");
+    const textLeft=text.getBoundingClientRect().left;
+    if(["ol","ul","task"].includes(block.kind)&&x<textLeft)return block.start;
     const input=host.querySelector("[data-md-edit]");
     if(input){
       const local=input.selectionDirection==="backward"?input.selectionStart:input.selectionEnd;
       return (block.from??block.start)+rawOffset(blockValue(block),block.text,local);
     }
-    const caret=document.caretRangeFromPoint?.(x,y), node=caret?.startContainer;
-    const segment=(node?.nodeType===Node.TEXT_NODE?node.parentElement:node)?.closest?.("[data-md-offset]");
-    if(segment&&host.contains(segment)){
-      const range=document.createRange();range.selectNodeContents(segment);range.setEnd(node,caret.startOffset);
-      const local=Number(segment.dataset.mdOffset)+range.toString().length;
-      return (block.from??block.start)+rawOffset(blockValue(block),block.text,local);
-    }
-    const rect=host.getBoundingClientRect();
-    return x<rect.left+10?block.from??block.start:block.end;
+    const caret=document.caretRangeFromPoint?.(x,y);
+    const offset=caret?domOffset(host,caret.startContainer,caret.startOffset,block):null;
+    if(offset!==null)return offset;
+    return x<=textLeft?block.from??block.start:block.end;
   }
   function rawOffset(normalized,raw,offset){
     if(!raw||normalized===raw)return Math.min(offset,raw?.length||0);
@@ -379,11 +592,14 @@ export function mountMarkdown(root,ui,actions) {
     input.style.height="0";
     input.style.height=Math.max(26,input.scrollHeight)+"px";
   }
-  function write(next,snapshot=true){
+  function bookmark(){
+    const field=stage.querySelector("[data-md-edit]");
+    return field?{kind:"md",index:Number(field.dataset.mdEdit),start:field.selectionStart,end:field.selectionEnd}:null;
+  }
+  function write(next,edit={cursor:bookmark()}){
     const raw=actions.raw();
     if(next===raw)return false;
-    if(snapshot){history.undo.push(raw);if(history.undo.length>120)history.undo.shift();history.redo.length=0;}
-    actions.change(next);
+    actions.change(next,edit);
     return true;
   }
   function paint(index,selection){
@@ -391,7 +607,9 @@ export function mountMarkdown(root,ui,actions) {
     const markup=markdownView(actions.raw(),{...ui,spellCheck:actions.spellCheck},actions.editable);
     const scratch=document.createElement("template");
     scratch.innerHTML=markup;
-    stage.replaceChildren(...scratch.content.querySelector("#markdown-blocks").children);
+    const next=document.adoptNode(scratch.content.querySelector("#markdown-blocks"));
+    reuseMarkdownImages(stage,next);
+    stage.replaceChildren(...next.children);
     actions.refreshImages?.();
     void renderDiagrams(stage);
     selectionClasses();
@@ -402,11 +620,16 @@ export function mountMarkdown(root,ui,actions) {
       if(actions.typewriter&&selection!==undefined)field.scrollIntoView({block:"center"});
     }
   }
-  function activate(index,offset){
+  function activate(index,offset,end=offset){
     const block=blocks()[index];
     if(!block||!actions.editable||!textKinds.test(block.kind))return;
-    if(ui.mdActive!==index||!stage.querySelector("[data-md-edit]")) paint(index,[offset??blockValue(block).length]);
-    else if(offset!==undefined){const field=stage.querySelector("[data-md-edit]");field.focus({preventScroll:true});field.setSelectionRange(offset,offset);}
+    const start=offset??blockValue(block).length;
+    if(ui.mdActive!==index||!stage.querySelector("[data-md-edit]")) paint(index,[start,end??start]);
+    else{
+      const field=stage.querySelector("[data-md-edit]");
+      field.focus({preventScroll:true});
+      if(offset!==undefined)field.setSelectionRange(start,end??start);
+    }
   }
   function format(kind,index=ui.mdActive,useContext=false,attachment){
     const raw=actions.raw(), block=blocks()[index];
@@ -458,37 +681,51 @@ export function mountMarkdown(root,ui,actions) {
     if(event.button!==0||event.target.closest("button,input,select"))return;
     selection=null;selectionInput?.remove();selectionInput=null;selectionClasses();
     const host=event.target.closest("[data-md-index]");
-    pointer=host?{host,x:event.clientX,y:event.clientY,offset:rawPosition(host,event.clientX,event.clientY),start:null,end:null}:null;
+    const data=host?blocks():[];
+    pointer=host?{host,data,offset:rawPosition(host,event.clientX,event.clientY,data),start:null}:null;
     if(pointer)document.addEventListener("pointerup",finishPointer,{once:true});
   });
   (pane||stage).addEventListener("pointermove",event=>{
     if(!pointer||(event.buttons&1)===0)return;
-    const host=document.elementFromPoint(event.clientX,event.clientY)?.closest("[data-md-index]");
+    let host=document.elementFromPoint(event.clientX,event.clientY)?.closest("[data-md-index]");
     const below=event.clientY>stage.getBoundingClientRect().bottom;
     if(!below&&(!host||!stage.contains(host)))return;
     if(host===pointer.host&&pointer.start===null)return;
     if(pointer.start===null){
       const input=pointer.host.querySelector("[data-md-edit]");
       if(input){
-        const block=blocks()[Number(pointer.host.dataset.mdIndex)];
+        const block=pointer.data[Number(pointer.host.dataset.mdIndex)];
         const offset=input.selectionDirection==="backward"?input.selectionEnd:input.selectionStart;
         pointer.start=block.from+rawOffset(blockValue(block),block.text,offset);
       }else pointer.start=pointer.offset;
+      if(stage.querySelector("[data-md-edit]")){
+        paint(null);
+        host=document.elementFromPoint(event.clientX,event.clientY)?.closest("[data-md-index]");
+      }
     }
-    pointer.end=below?actions.raw().length:rawPosition(host,event.clientX,event.clientY);
-    if(pointer.start!==null&&pointer.end!==null){selection={start:pointer.start,end:pointer.end};selectionClasses();}
+    const end=below?actions.raw().length:host&&stage.contains(host)?rawPosition(host,event.clientX,event.clientY,pointer.data):null;
+    if(pointer.start!==null&&end!==null){
+      const range=selectionBounds(pointer.data,pointer.start,end);
+      selection=range.start===range.end?null:range;
+      selectionClasses(pointer.data);
+    }
   });
   function finishPointer(){
     if(!root.isConnected)return;
+    if(!selection&&pointer&&!pointer.host.querySelector("[data-md-edit]")){
+      const range=nativeRange(pointer.data);
+      const first=pointer.data[Number(pointer.host.dataset.mdIndex)];
+      if(range&&first&&["ol","ul","task"].includes(first.kind)&&range.start===first.start)selection=range;
+    }
     if(selection&&selection.start!==selection.end){
-      document.getSelection()?.removeAllRanges();focusSelection();
+      document.getSelection()?.removeAllRanges();selectionClasses(pointer?.data);focusSelection();
     }
     pointer=null;
   }
   stage.addEventListener("click",event=>{
     if(selection&&selection.start!==selection.end)return;
     if(!document.getSelection()?.isCollapsed)return;
-    if(event.target.closest("button,input,textarea,a"))return;
+    if(event.target.closest("button,input,textarea,a,img[data-md-asset]"))return;
     const host=event.target.closest("[data-md-index]");
     if(!host)return;
     const index=Number(host.dataset.mdIndex);
@@ -525,6 +762,8 @@ export function mountMarkdown(root,ui,actions) {
     if(event.target.dataset.mdCell)cell=event.target.dataset.mdCell.split(",").map(Number);
   });
   function edit(input,composition=false){
+    const previous=pendingInput;
+    pendingInput=null;
     const index=Number(input.dataset.mdEdit), block=blocks()[index];
     if(!block)return;
     if(block.kind==="code"&&!input.closest(".md-kind-code")){
@@ -540,15 +779,15 @@ export function mountMarkdown(root,ui,actions) {
         input.value=spaced;input.setSelectionRange(position,position);
       }
     }
-    const settled=Date.now(), coalesced=lastInput?.index===index&&settled-lastInput.time<550&&!composition;
     const shortcut=block.kind==="p"?trigger(input.value):null;
     const next=editMarkdownBlock(actions.raw(),index,shortcut??input.value);
-    if(!write(next,!coalesced))return;
-    lastInput={index,time:settled};
+    const cursor=previous?.input===input?previous.cursor:null;
+    const group=!composition&&!shortcut&&cursor?typingGroup(previous.type,"md:"+index,cursor,bookmark()):null;
+    if(!write(next,{cursor,group}))return;
     if(block.virtual)ui.mdTail=false;
     const converted=blocks()[index];
     if(converted&&converted.kind!==block.kind&&textKinds.test(converted.kind)){
-      lastInput=null;paint(index,[Math.max(0,position-(converted.prefix?.length??0)+(block.prefix?.length??0))]);return;
+      paint(index,[Math.max(0,position-(converted.prefix?.length??0)+(block.prefix?.length??0))]);return;
     }
     if(block.virtual){paint(blocks().length-1,[position]);return;}
     if(block.kind==="code"&&block.language?.split(/\s+/)[0].toLowerCase()==="mermaid"){
@@ -566,8 +805,26 @@ export function mountMarkdown(root,ui,actions) {
       const added=input.value.slice(0,position).split("\n").length-1;
       paint(index+added,[input.value.slice(0,position).split("\n").at(-1).length]);return;
     }
+    const preview=input.parentElement.querySelector(".md-active-images");
+    if(preview){
+      const markup=activeImages(input.value);
+      if(preview.dataset.markup!==markup){
+        const next=document.createElement("template");
+        next.innerHTML=markup;
+        const content=document.adoptNode(next.content);
+        reuseMarkdownImages(preview,content);
+        preview.replaceChildren(content);
+        preview.dataset.markup=markup;
+        actions.refreshImages?.();
+      }
+    }
     if(!slash(index))actions.dismissSlash();
   }
+  stage.addEventListener("beforeinput",event=>{
+    if(event.target.dataset.mdEdit!==undefined&&(!event.isComposing||pendingInput?.input!==event.target)){
+      pendingInput={input:event.target,cursor:bookmark(),type:event.inputType};
+    }
+  });
   stage.addEventListener("input",event=>{
     const input=event.target;
     if(input===selectionInput&&selection&&!event.isComposing&&input.value){replaceSelection(input.value);return;}
@@ -597,18 +854,37 @@ export function mountMarkdown(root,ui,actions) {
     const text=input.value.slice(0,start)+urls.join(" ")+input.value.slice(end);
     if(write(editMarkdownBlock(raw,index,text)))paint(null);
   }
-  stage.addEventListener("paste",event=>{
-    const files=[...event.clipboardData.files];
-    if(!files.length){
-      if(selection){
-        event.preventDefault();
-        replaceSelection(event.clipboardData.getData("text/plain").replace(/\r\n?|\n/g,lineSeparator(actions.raw())));
-      }
+  function clipboard(event){
+    const target=event.target;
+    if(!stage.contains(target)&&target!==pane&&target!==document.body&&target!==document.documentElement)return;
+    if(!event.clipboardData||event.defaultPrevented)return;
+    const paste=event.type==="paste";
+    if(paste&&!actions.editable)return;
+    if(paste&&event.clipboardData.files.length&&stage.contains(target)){
+      event.preventDefault();
+      void attach([...event.clipboardData.files],target.closest("[data-md-index]")).catch(actions.error);
       return;
     }
-    event.preventDefault();
-    void attach(files,event.target.closest("[data-md-index]")).catch(actions.error);
-  });
+    const raw=actions.raw(),data=blocks(),range=clipboardRange(data,target);
+    if(!range)return;
+    const {start,end}=range;
+    if(paste){
+      if(!event.clipboardData.types.includes("text/plain"))return;
+      const text=event.clipboardData.getData("text/plain").replace(/\r\n?|\n/g,lineSeparator(raw));
+      event.preventDefault();
+      selection=range;
+      document.getSelection()?.removeAllRanges();
+      replaceSelection(text,{clipboard:true});
+    }else{
+      event.preventDefault();
+      event.clipboardData.setData("text/plain",markdownClipboardText(raw,data,start,end));
+      if(event.type==="cut"&&actions.editable){
+        selection=range;
+        document.getSelection()?.removeAllRanges();
+        replaceSelection("",{clipboard:true});
+      }else holdClipboardRange(range,target);
+    }
+  }
   stage.addEventListener("dragover",event=>{
     if(actions.editable&&event.dataTransfer.types.includes("Files"))event.preventDefault();
   });
@@ -618,15 +894,6 @@ export function mountMarkdown(root,ui,actions) {
     event.preventDefault();
     void attach(files,event.target.closest("[data-md-index]")).catch(actions.error);
   });
-  for(const type of ["copy","cut"]){
-    stage.addEventListener(type,event=>{
-      if(!selection)return;
-      const [start,end]=[selection.start,selection.end].sort((a,b)=>a-b);
-      event.preventDefault();
-      event.clipboardData.setData("text/plain",actions.raw().slice(start,end));
-      if(type==="cut"&&actions.editable)replaceSelection("");
-    });
-  }
   function commitField(input){
     if(!actions.editable||!input||!root.contains(input))return;
     const raw=actions.raw();
@@ -653,11 +920,6 @@ export function mountMarkdown(root,ui,actions) {
       if(root.isConnected&&ui.mdActive===index&&document.activeElement!==input&&!document.activeElement?.closest("#markdown-editor, #overlay"))paint(null);
     },0);
   });
-  function undo(redo=false){
-    const from=redo?history.redo:history.undo,to=redo?history.undo:history.redo;
-    if(!from.length)return;
-    to.push(actions.raw());actions.change(from.pop());lastInput=null;selection=null;actions.redraw(ui.mdActive);
-  }
   function key(event){
     if(event.isComposing||!actions.editable)return false;
     const input=event.target, index=Number(input.dataset.mdEdit), key=event.key.toLowerCase();
@@ -670,12 +932,9 @@ export function mountMarkdown(root,ui,actions) {
       return true;
     }
     if(input.matches("[data-md-cell],[data-md-check]"))return false;
-    if(event.ctrlKey&&key==="a"){
+    if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&key==="a"){
       event.preventDefault();
-      const raw=actions.raw(),list=blocks();
-      selection={start:list[0]?.start??0,end:raw.length};
-      document.getSelection()?.removeAllRanges();
-      selectionClasses();focusSelection();return true;
+      return selectAll();
     }
     if(event.ctrlKey&&["home","end"].includes(key)){
       event.preventDefault();
@@ -683,8 +942,11 @@ export function mountMarkdown(root,ui,actions) {
       if(event.shiftKey){
         const block=list[index];
         const start=selection?.start??(block?(block.from??block.start)+rawOffset(blockValue(block),block.text,input.selectionStart):list[0]?.start||0);
-        selection={start,end:key==="home"?list[0]?.start||0:actions.raw().length};
-        selectionClasses();focusSelection();return true;
+        const end=key==="home"?list[0]?.start||0:actions.raw().length;
+        const range=selectionBounds(list,start,end);
+        selection=start<=end?range:{start:range.end,end:range.start};
+        if(stage.querySelector("[data-md-edit]"))paint(null);else selectionClasses();
+        focusSelection();return true;
       }
       selection=null;selectionInput?.remove();selectionInput=null;selectionClasses();
       const enabled=list.map((block,index)=>({block,index})).filter(({block})=>textKinds.test(block.kind));
@@ -697,10 +959,11 @@ export function mountMarkdown(root,ui,actions) {
       }
       return true;
     }
-    if(event.ctrlKey&&["z","y"].includes(key)){event.preventDefault();undo(event.shiftKey||key==="y");return true;}
+    if((key==="delete"||key==="backspace")&&deleteSelection()){
+      event.preventDefault();return true;
+    }
     if(selection){
       if(key==="tab"&&!event.ctrlKey&&!event.altKey){event.preventDefault();return true;}
-      if(key==="delete"||key==="backspace"){event.preventDefault();return replaceSelection("");}
       if(key==="enter"){event.preventDefault();return replaceSelection(lineSeparator(actions.raw()));}
       if(input!==selectionInput&&!event.ctrlKey&&!event.altKey&&event.key.length===1){event.preventDefault();return replaceSelection(event.key);}
       if(["arrowleft","arrowright","arrowup","arrowdown"].includes(key)){
@@ -712,12 +975,28 @@ export function mountMarkdown(root,ui,actions) {
       }
     }
     if(!Number.isInteger(index))return false;
-    if(event.ctrlKey&&["b","i"].includes(key)){event.preventDefault();format(key==="b"?"bold":"italic",index);return true;}
+    if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&["b","i"].includes(key)){
+      event.preventDefault();format(key==="b"?"bold":"italic",index);return true;
+    }
     const list=blocks(), block=list[index], raw=actions.raw();
     if(!block)return false;
     const point=input.selectionStart,end=input.selectionEnd,br=lineSeparator(raw);
+    if(key==="delete"&&point===end&&block.kind==="p"&&!block.text.trim()){
+      const start=block.after>block.end?block.start:list[index-1]?.end??block.start;
+      if(!block.virtual&&start<block.after){
+        event.preventDefault();
+        write(replaceText(raw,start,block.after,""));
+        paint(Math.min(index,blocks().length-1),[0]);
+        return true;
+      }
+      if(block.virtual&&ui.mdTail){
+        event.preventDefault();ui.mdTail=false;
+        paint(Math.max(0,index-1));
+        return true;
+      }
+    }
     if(key==="tab"&&!event.ctrlKey&&!event.altKey){
-      event.preventDefault();lastInput=null;
+      event.preventDefault();
       if(block.kind==="code"){
         if(event.shiftKey){
           const start=input.value.lastIndexOf("\n",point-1)+1;
@@ -732,7 +1011,7 @@ export function mountMarkdown(root,ui,actions) {
       write(replaceText(raw,block.end,block.end,br+br+fence));paint(index,[0]);return true;
     }
     if(key==="enter"&&!event.shiftKey&&block.kind!=="code"){
-      event.preventDefault();lastInput=null;
+      event.preventDefault();
       if(block.kind==="p"&&new RegExp("^(?:"+ticks.repeat(3)+"|~{3,})(?:[^"+ticks+"]*)$").test(input.value)){
         const fence=input.value[0].repeat(3);
         write(replaceText(raw,block.end,block.end,br+br+fence));paint(index,[0]);return true;
@@ -769,7 +1048,12 @@ export function mountMarkdown(root,ui,actions) {
   const active=stage.querySelector("[data-md-edit]");
   if(active)resize(active);
   void renderDiagrams(stage);
-  return {activate,format,slash,key,undo,paint,commit:()=>commitField(document.activeElement),selectedText(){
+  return {activate,format,slash,key,paint,selectAll,deleteSelection,clipboard,bookmark,commit:()=>commitField(document.activeElement),clipboardText(hold=false){
+    const data=blocks(),target=document.activeElement,range=clipboardRange(data,target);
+    if(!range)return "";
+    if(hold)holdClipboardRange(range,target);
+    return markdownClipboardText(actions.raw(),data,range.start,range.end);
+  },selectedText(){
     if(selection)return actions.raw().slice(Math.min(selection.start,selection.end),Math.max(selection.start,selection.end));
     const input=stage.querySelector("[data-md-edit]");
     return input?.value.slice(input.selectionStart,input.selectionEnd)||"";
@@ -777,9 +1061,6 @@ export function mountMarkdown(root,ui,actions) {
     const list=blocks();
     const first=list.findIndex(block=>textKinds.test(block.kind)&&block.text.trim());
     activate(first<0?list.findIndex(block=>textKinds.test(block.kind)):first,0);
-  },bookmark(){
-    const field=stage.querySelector("[data-md-edit]");
-    return field?{index:Number(field.dataset.mdEdit),offset:field.selectionStart}:null;
   },table(command,index){
     const [previous,row=0,col=0]=cell||[];
     if(command.startsWith("drop")&&previous!==index){actions.error("请先选择要删除的行或列。");return;}
@@ -791,6 +1072,17 @@ export function mountMarkdown(root,ui,actions) {
     if(write(replaceText(raw,first.start,last.end,raw.slice(last.start,last.end)+raw.slice(first.end,last.start)+raw.slice(first.start,first.end))))paint(index+direction);
   },fold(index){
     const set=new Set(ui.mdFold||[]);if(set.has(index))set.delete(index);else set.add(index);ui.mdFold=[...set];paint(null);
+  },revealHeading(index){
+    const data=blocks(),folded=new Set(ui.mdFold||[]);
+    let level=Number(data[index]?.kind.slice(1));
+    for(let i=index-1;i>=0&&level>1;i--){
+      const ancestor=/^h([1-6])$/.exec(data[i].kind);
+      if(ancestor&&Number(ancestor[1])<level){
+        level=Number(ancestor[1]);
+        folded.delete(i);
+      }
+    }
+    if(folded.size!==(ui.mdFold?.length||0)){ui.mdFold=[...folded];paint(ui.mdActive);}
   },selection(){return context;},replace(raw){if(write(raw))paint(ui.mdActive);}};
 }
 

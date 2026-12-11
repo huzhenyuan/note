@@ -635,7 +635,7 @@ mod tests {
         assert!(expected.iter().any(|(_, _, text)| text == &first.text));
 
         let history = root
-            .join(".quiet-tauri")
+            .join(crate::workspace::PRIVATE)
             .join("history")
             .join(crate::workspace::stamp(path.as_bytes()));
         let retry_marker = history.join(&expected[0].0);
@@ -734,7 +734,7 @@ mod tests {
                 .windows(text.len())
                 .any(|window| window == text.as_bytes()));
         }
-        let old_metadata = library.root.join(".quiet-tauri").join("history");
+        let old_metadata = library.metadata_path().join("history");
         for directory in fs::read_dir(old_metadata).unwrap() {
             assert_eq!(fs::read_dir(directory.unwrap().path()).unwrap().count(), 0);
         }

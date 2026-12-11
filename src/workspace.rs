@@ -1,3 +1,4 @@
+use quick_xml::{events::Event, Reader};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,12 +18,33 @@ use std::{cell::{Cell, RefCell}, time::Duration};
 use crate::history_retention::{self, HistoryCleanup, HistoryRetention};
 
 pub type Result<T> = std::result::Result<T, String>;
-const PRIVATE: &str = ".quiet-tauri";
-pub(crate) const EMPTY_BOARD: &str = r##"{"type":"excalidraw","version":2,"source":"quiet-tauri","elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}"##;
+pub(crate) const PRIVATE: &str = ".note-tauri";
+pub(crate) const EMPTY_BOARD: &str = r##"{"type":"excalidraw","version":2,"source":"note-tauri","elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}"##;
 const EMPTY_TABLE: &str = r#"{"fields":["标题"],"rows":[]}"#;
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+pub(crate) fn is_metadata_name(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with("-tauri")
+}
+
+fn legacy_metadata_dir(root: &Path) -> Option<PathBuf> {
+    if root.join(PRIVATE).symlink_metadata().is_ok() {
+        return None;
+    }
+    let mut candidates = fs::read_dir(root).ok()?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        let path = entry.path();
+        (is_metadata_name(name) && !is_link(&path)
+            && ["history", "trash"].iter().any(|part| path.join(part).is_dir()))
+            .then_some(path)
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
 }
 
 pub(crate) fn clock() -> u128 {
@@ -182,6 +204,8 @@ pub struct Entry {
     pub(crate) created: u64,
     pub(crate) excerpt: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) board_preview: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) encrypted: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) global_encryption: bool,
@@ -263,7 +287,7 @@ impl Library {
             report.record(vault.borrow_mut().prune_history(policy, now));
             return report;
         }
-        let private = self.metadata_dir.clone().unwrap_or_else(|| self.root.join(PRIVATE));
+        let private = self.metadata_path();
         if !is_link(&private) {
             history_retention::clean_history_dirs(&private.join("history"), policy, now, &mut report);
             let trash = private.join("trash");
@@ -478,8 +502,9 @@ impl Library {
             return Err("请选择资料库文件夹。".into());
         }
         let vault = root.join(vault::STORAGE).symlink_metadata().is_ok().then(|| RefCell::new(Vault::locked(root.clone())));
+        let metadata_dir = legacy_metadata_dir(&root);
         Ok(Self {
-            root, metadata_dir: None, vault, protected_files: RefCell::default(), retention: Cell::default(),
+            root, metadata_dir, vault, protected_files: RefCell::default(), retention: Cell::default(),
         })
     }
 
@@ -509,6 +534,7 @@ impl Library {
                 modified: time_ms(metadata.modified()),
                 created: time_ms(metadata.created()),
                 excerpt: String::new(),
+                board_preview: false,
                 encrypted: protected_file::protected(&path), locked: protected_file::protected(&path),
                 global_encryption: protected_file::uses_global_key(&path),
             });
@@ -578,11 +604,12 @@ impl Library {
         Ok(folder)
     }
 
+    pub(crate) fn metadata_path(&self) -> PathBuf {
+        self.metadata_dir.clone().unwrap_or_else(|| self.root.join(PRIVATE))
+    }
+
     fn private(&self) -> Result<PathBuf> {
-        let directory = self
-            .metadata_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join(PRIVATE));
+        let directory = self.metadata_path();
         if is_link(&directory) {
             return Err("原型数据目录不可用。".into());
         }
@@ -646,12 +673,19 @@ impl Library {
             }
             let encrypted = matches!(resource, "md" | "doc" | "board" | "db") && protected_file::protected(&path);
             let locked = encrypted && !self.protected_files.borrow().contains_key(&path);
-            let excerpt = match resource {
-                "doc" | "md" if !encrypted && metadata.len() <= 1_000_000 => fs::read_to_string(&path)
-                    .ok()
-                    .map(|body| plain(&body, resource).chars().take(170).collect())
+            let size = metadata.len();
+            let (excerpt, board_preview) = match resource {
+                "doc" if !encrypted && size <= 1_000_000 => fs::read_to_string(&path)
+                    .map(|body| {
+                        let (text, has_board) = document_text(&body);
+                        (text.chars().take(170).collect(), has_board)
+                    })
                     .unwrap_or_default(),
-                _ => String::new(),
+                "doc" | "board" if !encrypted => (String::new(), true),
+                "md" if !encrypted && size <= 1_000_000 => fs::read_to_string(&path)
+                    .map(|body| (plain(&body, resource).chars().take(170).collect(), false))
+                    .unwrap_or_default(),
+                _ => (String::new(), false),
             };
             entries.push(Entry {
                 path: self.relative(&path)?,
@@ -661,6 +695,7 @@ impl Library {
                 modified: time_ms(metadata.modified()),
                 created: time_ms(metadata.created()),
                 excerpt,
+                board_preview,
                 encrypted, locked, global_encryption: encrypted && protected_file::uses_global_key(&path),
             });
             if metadata.is_dir() {
@@ -830,6 +865,61 @@ impl Library {
             return file.save(&path,&bytes,text,self.retention.get());
         }
         self.write(&path, text, revision, true)
+    }
+
+    pub fn database_sql(&self, relative: &str, sql: &str, allow_write: bool, expected: Option<&str>) -> Result<crate::database_sql::SqlResult> {
+        use crate::database_sql::{execute, SqlResult};
+        use rusqlite::{OpenFlags, TransactionBehavior};
+
+        if self.vault.is_some() { return Err("旧版加密资料库需要先迁移，才能使用 SQL。".into()); }
+        let path = self.resolve(relative)?;
+        if kind(&path, false) != "db" { return Err("请选择 SQLite 数据库。".into()); }
+        let check_revision = |actual: &str| {
+            if expected.is_some_and(|revision| revision != actual) {
+                Err("数据库已修改，请重新打开后执行 SQL。".to_owned())
+            } else { Ok(()) }
+        };
+
+        if protected_file::protected(&path) {
+            let bytes = protected_file::read_bytes(&path)?;
+            check_revision(&protected_file::revision(&bytes))?;
+            let files = self.protected_files.borrow();
+            let file = files.get(&path).ok_or(protected_file::LOCKED)?;
+            let content = file.load(&bytes)?;
+            let mut db = database_memory(&protected_file::decode_database(&content.text)?)?;
+            let transaction = db.transaction().map_err(message)?;
+            let previous = allow_write.then(|| database_connection_text(&transaction)).transpose()?;
+            let (statements, written) = execute(&transaction, sql, allow_write)?;
+            let revision = if written {
+                database_connection_text(&transaction)?;
+                transaction.commit().map_err(message)?;
+                let saved = db.serialize("main").map_err(message)?;
+                let previous = previous.ok_or("无法读取数据库的现有版本。")?;
+                file.save_with(&path, &bytes, self.retention.get(), |_| {
+                    Ok(Some((protected_file::encode_database(&saved), previous)))
+                })?
+            } else { protected_file::revision(&bytes) };
+            return Ok(SqlResult { statements, written, revision });
+        }
+
+        let flags = if allow_write { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+        let mut db = Connection::open_with_flags(&path, flags).map_err(message)?;
+        db.busy_timeout(Duration::from_secs(2)).map_err(message)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;").map_err(message)?;
+        let behavior = if allow_write { TransactionBehavior::Immediate } else { TransactionBehavior::Deferred };
+        let transaction = db.transaction_with_behavior(behavior).map_err(message)?;
+        check_revision(&crate::database::revision(&path, &fs::read(&path).map_err(message)?)?)?;
+        let previous = allow_write.then(|| database_connection_text(&transaction).ok()).flatten();
+        let (statements, written) = execute(&transaction, sql, allow_write)?;
+        if let Some(previous) = previous.filter(|_| written) {
+            database_connection_text(&transaction).map_err(|error| format!("修改会使 Note 的数据库视图无法读取：{error}"))?;
+            self.with_snapshot(&path, previous.as_bytes(), true, || transaction.commit().map_err(message))?;
+        } else {
+            transaction.commit().map_err(message)?;
+        }
+        drop(db);
+        let revision = crate::database::revision(&path, &fs::read(&path).map_err(message)?)?;
+        Ok(SqlResult { statements, written, revision })
     }
 
     fn write(&self, path: &Path, text: &str, revision: &str, snapshots: bool) -> Result<String> {
@@ -1124,7 +1214,7 @@ impl Library {
     }
 
     fn trash(&self) -> Result<Vec<Trash>> {
-        let directory = self.root.join(PRIVATE).join("trash");
+        let directory = self.metadata_path().join("trash");
         if !directory.exists() {
             return Ok(Vec::new());
         }
@@ -1197,18 +1287,36 @@ fn plain(text: &str, resource: &str) -> String {
     if resource != "doc" {
         return text.trim_start_matches('\u{feff}').trim().into();
     }
-    let body = text.split_once("</title>").map_or(text, |(_, body)| body);
-    let mut inside = false;
+    document_text(text).0
+}
+
+fn document_text(text: &str) -> (String, bool) {
+    let mut reader = Reader::from_str(text.trim_start_matches('\u{feff}'));
     let mut result = String::new();
-    for ch in body.chars() {
-        match ch {
-            '<' => inside = true,
-            '>' if inside => inside = false,
-            _ if !inside => result.push(ch),
-            _ => (),
+    let mut has_board = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) if matches!(tag.local_name().as_ref(), "title" | "whiteboard") => {
+                if tag.local_name().as_ref() == "whiteboard" {
+                    has_board |= tag.try_get_attribute("type").ok().flatten()
+                        .is_some_and(|attr| attr.value.as_ref() == "excalidraw");
+                }
+                if reader.read_to_end(tag.name()).is_err() { break; }
+            }
+            Ok(Event::Text(text)) => result.push_str(text.as_ref()),
+            Ok(Event::CData(text)) => result.push_str(text.as_ref()),
+            Ok(Event::GeneralRef(reference)) => {
+                if let Ok(Some(character)) = reference.resolve_char_ref() {
+                    result.push(character);
+                } else if let Some(value) = quick_xml::escape::resolve_predefined_entity(reference.as_ref()) {
+                    result.push_str(value);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
     }
-    result.trim().into()
+    (result.trim().into(), has_board)
 }
 
 pub(crate) fn is_token(name: &str) -> bool {
@@ -1265,33 +1373,32 @@ fn table_read(path: &Path) -> Result<String> {
 }
 
 fn table_connection_text(connection: &Connection) -> Result<String> {
-    let fields = connection.query_row(
-        "SELECT fields FROM quiet_tauri_fields WHERE id = 1",
-        [],
-        |row| row.get::<_, String>(0),
-    );
-    let Ok(fields) = fields else {
-        return connection
-            .query_row(
-                "SELECT state FROM quiet_tauri_data WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| "此 SQLite 文件使用其他数据库结构，原型无法编辑。".to_owned());
-    };
-    let mut query = connection
-        .prepare("SELECT cells FROM quiet_tauri_records ORDER BY position")
-        .map_err(message)?;
-    let rows = query
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(message)?
-        .map(|row| serde_json::from_str(&row.map_err(message)?).map_err(message))
-        .collect::<Result<Vec<_>>>()?;
-    serde_json::to_string(&Table {
-        fields: serde_json::from_str(&fields).map_err(message)?,
-        rows,
-    })
-    .map_err(message)
+    use crate::database::{metadata_table, quote};
+    let unsupported = || "此 SQLite 文件使用其他数据库结构，原型无法编辑。".to_owned();
+    let fields_table = metadata_table(connection, "note_tauri_fields", "*_tauri_fields").map_err(message)?;
+    if let Some(fields_table) = fields_table {
+        if let Ok(fields) = connection.query_row(
+            &format!("SELECT fields FROM {} WHERE id = 1", quote(&fields_table)),
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            let records_table = format!("{}_records", fields_table.trim_end_matches("_fields"));
+            let mut query = connection
+                .prepare(&format!("SELECT cells FROM {} ORDER BY position", quote(&records_table)))
+                .map_err(message)?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0)).map_err(message)?
+                .map(|row| serde_json::from_str(&row.map_err(message)?).map_err(message))
+                .collect::<Result<Vec<_>>>()?;
+            return serde_json::to_string(&Table {
+                fields: serde_json::from_str(&fields).map_err(message)?,
+                rows,
+            }).map_err(message);
+        }
+    }
+    let state = metadata_table(connection, "note_tauri_data", "*_tauri_data")
+        .map_err(message)?.ok_or_else(unsupported)?;
+    connection.query_row(&format!("SELECT state FROM {} WHERE id = 1", quote(&state)), [], |row| row.get(0))
+        .map_err(|_| unsupported())
 }
 
 fn initial_book(name: &str, data: Table) -> crate::database::Book {
@@ -1436,16 +1543,18 @@ fn write_table_connection(connection: &mut Connection, table: &Table, check: imp
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(message)?;
     check()?;
+    crate::database::rename_metadata_table(&transaction, "note_tauri_fields", "*_tauri_fields").map_err(message)?;
+    crate::database::rename_metadata_table(&transaction, "note_tauri_records", "*_tauri_records").map_err(message)?;
     transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS quiet_tauri_fields (id INTEGER PRIMARY KEY CHECK(id = 1), fields TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS quiet_tauri_records (position INTEGER PRIMARY KEY, cells TEXT NOT NULL);
-         DELETE FROM quiet_tauri_records;",
+        "CREATE TABLE IF NOT EXISTS note_tauri_fields (id INTEGER PRIMARY KEY CHECK(id = 1), fields TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS note_tauri_records (position INTEGER PRIMARY KEY, cells TEXT NOT NULL);
+         DELETE FROM note_tauri_records;",
     ).map_err(message)?;
-    transaction.execute("INSERT INTO quiet_tauri_fields (id, fields) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET fields = excluded.fields",
+    transaction.execute("INSERT INTO note_tauri_fields (id, fields) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET fields = excluded.fields",
         params![serde_json::to_string(&table.fields).map_err(message)?]).map_err(message)?;
     {
         let mut insert = transaction
-            .prepare("INSERT INTO quiet_tauri_records (position, cells) VALUES (?1, ?2)")
+            .prepare("INSERT INTO note_tauri_records (position, cells) VALUES (?1, ?2)")
             .map_err(message)?;
         for (position, row) in table.rows.iter().enumerate() {
             insert
@@ -1462,6 +1571,48 @@ fn write_table_connection(connection: &mut Connection, table: &Table, check: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_scopes_writes_and_rolls_back_failed_scripts() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = Library::open_existing(directory.path()).unwrap();
+        let path = library.root.join("example.sqlite");
+        Connection::open(&path).unwrap().execute_batch("CREATE TABLE example(value TEXT); INSERT INTO example VALUES ('before');").unwrap();
+        let query = library.database_sql("example.sqlite", "SELECT value FROM example;", false, None).unwrap();
+        assert_eq!(serde_json::to_value(&query.statements[0]).unwrap()["rows"][0][0], "before");
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE \"订单'明细\" (id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT 'draft'); CREATE VIEW titles AS SELECT title FROM \"订单'明细\";",
+        ).unwrap();
+        let schema = library.database_sql("example.sqlite",
+            r#"SELECT rowid, name, type FROM main.sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name COLLATE NOCASE, name LIMIT 65 OFFSET 0;
+               SELECT name, type, "notnull", dflt_value, pk, hidden
+               FROM pragma_table_xinfo((SELECT name FROM main.sqlite_schema WHERE rowid=2), 'main') ORDER BY cid LIMIT 65 OFFSET 0"#,
+            false, None).unwrap();
+        let statements = serde_json::to_value(&schema.statements).unwrap();
+        assert_eq!(statements[0]["rows"][1], serde_json::json!(["3", "titles", "view"]));
+        assert_eq!(statements[1]["rows"][0], serde_json::json!(["id", "INTEGER", "0", null, "1", "0"]));
+        assert_eq!(statements[1]["rows"][1], serde_json::json!(["title", "TEXT", "1", "'draft'", "0", "0"]));
+        assert!(library.database_sql("example.sqlite", "UPDATE example SET value='denied';", false, None).is_err());
+        assert!(library.database_sql("example.sqlite", "UPDATE example SET value='partial'; SELECT * FROM missing;", true, None).is_err());
+        assert!(library.database_sql("example.sqlite", "ATTACH DATABASE ':memory:' AS other;", true, None).is_err());
+        let result = library.database_sql("example.sqlite", "UPDATE example SET value='saved'; SELECT value FROM example;", true, Some(&schema.revision)).unwrap();
+        assert!(result.written);
+        assert_eq!(serde_json::to_value(&result.statements[1]).unwrap()["rows"][0][0], "saved");
+        assert!(library.database_sql("example.sqlite", "SELECT * FROM example;", false, Some(&query.revision)).is_err());
+
+        let managed = library.change("create:db", "", "管理表").unwrap();
+        let previous = library.read(&managed).unwrap();
+        let model: serde_json::Value = serde_json::from_str(&previous.text).unwrap();
+        let sheet = &model["sheets"][0];
+        let table = crate::database::quote(sheet["name"].as_str().unwrap());
+        let column = crate::database::quote(sheet["fields"][0]["name"].as_str().unwrap());
+        let sql = format!("INSERT INTO {table}(id, {column}) VALUES (100, '新行');");
+        library.database_sql(&managed, &sql, true, Some(&previous.revision)).unwrap();
+        assert!(library.read(&managed).unwrap().text.contains("新行"));
+        let versions = library.history(&managed).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(library.change("snapshot", &managed, &versions[0].id).unwrap(), previous.text);
+    }
 
     #[test]
     fn display_path_preserves_windows_drive_roots_and_network_shares() {
@@ -1559,7 +1710,7 @@ mod tests {
         assert_eq!(reopened.history(&path).unwrap().len(), 1);
         let connection = Connection::open(library.resolve(&path).unwrap()).unwrap();
         let count: u32 = connection
-            .query_row("SELECT COUNT(*) FROM quiet_tauri_records", [], |row| {
+            .query_row("SELECT COUNT(*) FROM note_tauri_records", [], |row| {
                 row.get(0)
             })
             .unwrap();
@@ -1571,5 +1722,58 @@ mod tests {
         assert_eq!(versions.len(), 1);
         assert_eq!(reopened.change("snapshot", &path, &versions[0].id).unwrap(), text);
         assert_eq!(reopened.read(&path).unwrap().text, opened.text);
+    }
+
+    #[test]
+    fn listing_excerpts_omit_embedded_board_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = Library::open_existing(directory.path()).unwrap();
+        fs::write(
+            library.root.join("画板文档.xml"),
+            r#"<title>标题</title><p>图形 &amp; 文字</p>
+<whiteboard height="360" type="excalidraw">{&quot;elements&quot;:[]}</whiteboard>
+<p>画板之后</p>"#,
+        ).unwrap();
+        fs::write(library.root.join("画板.excalidraw"), EMPTY_BOARD).unwrap();
+        fs::write(library.root.join("正文.xml"), "<p>普通正文</p>").unwrap();
+        let listing = library.listing().unwrap();
+        let doc = listing.entries.iter().find(|entry| entry.path == "画板文档.xml").unwrap();
+        assert!(doc.board_preview);
+        assert_eq!(doc.excerpt, "图形 & 文字\n\n画板之后");
+        assert!(listing.entries.iter().any(|entry| entry.kind == "board" && entry.board_preview));
+        assert!(listing.entries.iter().any(|entry| entry.path == "正文.xml" && !entry.board_preview));
+    }
+
+    #[test]
+    fn opens_existing_metadata_and_updates_older_sqlite_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = Library::open_existing(directory.path()).unwrap();
+        let path = library.root.join("旧表.sqlite");
+        let original = r#"{"fields":["标题"],"rows":[["之前的记录"]]}"#;
+        let table = serde_json::from_str(original).unwrap();
+        write_table(&path, &table, None).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE note_tauri_fields RENAME TO legacy_tauri_fields;
+             ALTER TABLE note_tauri_records RENAME TO legacy_tauri_records;",
+        ).unwrap();
+        assert_eq!(table_connection_text(&db).unwrap(), original);
+        drop(db);
+
+        library.change("trash", "旧表.sqlite", "").unwrap();
+        let old_metadata = library.root.join(".legacy-tauri");
+        fs::rename(library.metadata_path(), &old_metadata).unwrap();
+        let reopened = Library::open_existing(directory.path()).unwrap();
+        assert_eq!(reopened.metadata_path(), old_metadata);
+        let trash = reopened.listing().unwrap().trash;
+        assert_eq!(trash.len(), 1);
+        reopened.change("restore", &trash[0].id, "").unwrap();
+        assert_eq!(table_read(&path).unwrap(), original);
+
+        write_table(&path, &table, None).unwrap();
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(table_connection_text(&db).unwrap(), original);
+        let count: u32 = db.query_row("SELECT count(*) FROM note_tauri_records", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 }

@@ -65,7 +65,7 @@ mod keychain {
     use std::path::Path;
     use zeroize::Zeroizing;
 
-    const SERVICE: &str = "local.quiet.tauri.prototype";
+    const SERVICE: &str = "local.note.app";
 
     fn account(path: &Path, domain: &[u8]) -> String {
         format!("{}:{}", String::from_utf8_lossy(domain), path.to_string_lossy())

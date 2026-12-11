@@ -42,7 +42,7 @@ pub async fn export_pdf(window: WebviewWindow, name: String) -> Result<bool> {
     }
     let parent = target.parent().ok_or("保存位置无效。")?;
     let temporary = tempfile::Builder::new()
-        .prefix(".quiet-print-")
+        .prefix(".note-print-")
         .suffix(".pdf")
         .tempfile_in(parent)
         .map_err(message)?

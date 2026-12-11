@@ -1,6 +1,6 @@
 import {$,$$,esc,icon,uid} from "./common.js";
 import {linear,visible,byId,selectable,width,height,center,distance,boxOf,rotate,bounds,unionBounds,hitElement,nearestBinding,project,newElement,updateBindings,
-  reconcileScene,groupMembers,withChildren,duplicateElements,version,drawBoardElement,svgBoard,fontName,textLines,icons,imageData} from "./board-model.js";
+  reconcileScene,groupMembers,withChildren,duplicateElements,version,drawBoardElement,svgBoard,fontName,textLines,icons,imageData,boardBackground} from "./board-model.js";
 
 const colors=["#242526","#c33b37","#20744a","#2469ad","#7856a9","#e8842d","#ffffff"];
 const fills=["transparent","#f4aeaa","#b5dfc4","#bad7f4","#d9c6f2","#f9e49b","#ffffff"];
@@ -9,7 +9,7 @@ const keyControl=(action,html,value="",title="",className="icon")=>'<button type
 const menuItem=(action,title,value="")=>keyControl(action,esc(title),value,title,"menu-row");
 const clamp=(v,min,max)=>Math.min(max,Math.max(v,min));
 const point=(x,y)=>({x,y});
-const palette=(type,items,active)=>'<div class="board-swatches">'+items.map(item=>keyControl("style",'<span class="board-swatch'+(item==="transparent"?" empty":"")+'" style="--swatch:'+item+'"></span>',JSON.stringify([type,item]),type==="strokeColor"?"描边 "+item:"背景 "+item,"swatch-control "+(active===item?"on":""))).join("")+'</div>';
+const palette=(type,items,active)=>'<div class="board-swatches">'+items.map(item=>keyControl("style",'<span class="board-swatch'+(item==="transparent"?" transparent":"")+'" style="--swatch:'+item+'"></span>',JSON.stringify([type,item]),type==="strokeColor"?"描边 "+item:item==="transparent"?"透明背景":"背景 "+item,"swatch-control "+(active===item?"on":""))).join("")+'</div>';
 const choices=(type,items,active)=>'<div class="board-choices">'+items.map(([value,label])=>keyControl("style",esc(label),JSON.stringify([type,value]),label,"text-button "+(JSON.stringify(active)===JSON.stringify(value)?"on":""))).join("")+'</div>';
 
 export function mountBoardEditor(host,draft,actions){
@@ -112,19 +112,20 @@ export function mountBoardEditor(host,draft,actions){
       if(canvas.width!==w)canvas.width=w;
       if(canvas.height!==h)canvas.height=h;
       ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w/dpr,h/dpr);
-      const bg=scene.appState?.viewBackgroundColor;
-      ctx.fillStyle=/^#[0-9a-f]{6}$/i.test(bg||"")?bg:"#fff";ctx.fillRect(0,0,w/dpr,h/dpr);
+      const style=getComputedStyle(stage),bg=boardBackground(scene);
+      const themeInk=!bg&&style.colorScheme==="dark"?style.color:undefined;
+      if(bg){ctx.fillStyle=bg;ctx.fillRect(0,0,w/dpr,h/dpr);}
       if(ui.grid){
         const step=Math.max(5,20*ui.zoom);
-        ctx.fillStyle="#cdd6cd";
+        ctx.fillStyle=style.borderTopColor;
         for(let x=((ui.pan.x%step)+step)%step;x<canvas.clientWidth;x+=step)for(let y=((ui.pan.y%step)+step)%step;y<canvas.clientHeight;y+=step)ctx.fillRect(x,y,1,1);
       }
       ctx.translate(ui.pan.x,ui.pan.y);ctx.scale(ui.zoom,ui.zoom);
       for(const el of visible(scene)){
         if(textEditor?.element===el)continue;
-        drawBoardElement(ctx,el,scene,asset);
+        drawBoardElement(ctx,el,scene,asset,themeInk);
       }
-      if(gesture?.shape&&!gesture.kind.includes("endpoint"))drawBoardElement(ctx,gesture.shape,scene,asset);
+      if(gesture?.shape&&!gesture.kind.includes("endpoint"))drawBoardElement(ctx,gesture.shape,scene,asset,themeInk);
       const set=picked();
       if(set.length&&!gesture?.shape){
         const b=unionBounds(set,scene);
@@ -813,6 +814,6 @@ export function mountBoardEditor(host,draft,actions){
   });
 
   chrome();
-  return {saveState,commit:()=>finishText(true)};
+  return {saveState,redraw:paint,commit:()=>finishText(true)};
 }
 

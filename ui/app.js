@@ -1,13 +1,17 @@
 import { $, $$, esc, button, iconButton, menuRow, divider, names, icon, parent, stem, date, uid, AUTH_NAME, AUTH_HINT, IS_MAC } from "./common.js";
-import { sidebar, chrome, folderHtml, SETTINGS, children } from "./views.js";
+import { sidebar, chrome, folderHtml, SETTINGS, children, resourceIcon, agentToggle, outlineToggle } from "./views.js";
 import {settingsSidebar,settingsContent,editableShortcuts,showShortcut} from "./settings.js";
-import { editorHtml, richPreview, readEditor, renameXml, addProperty, slashContext, slashRows, applyFormat, markdownShortcut, findHtml, findMatches, highlightMatch, replaceMatches, embeddedBoardAt, updateEmbeddedBoard } from "./editor.js";
-import {mountMarkdown,markdownFind,frontMatter,setFrontMatter,markdownMenuRows,parseMarkdown,markdownBlocks} from "./markdown.js";
+import { editorHtml, richPreview, readEditor, renameXml, addProperty, slashContext, slashRows, applyFormat, markdownShortcut, findHtml, findMatches, highlightMatch, replaceMatches, embeddedBoardAt, updateEmbeddedBoard, firstEmbeddedBoard, validNoteXml } from "./editor.js";
+import {mountMarkdown,markdownFind,frontMatter,setFrontMatter,markdownMenuRows,parseMarkdown,markdownBlocks,markdownHeadingLabel} from "./markdown.js";
 import { mountBoardEditor } from "./board.js";
 import { boardPreview, reconcileScene } from "./board-model.js";
 import { mountDatabase } from "./database.js";
 import { normalizeBook } from "./database-model.js";
 import { renderDiagrams } from "./diagrams.js";
+import { createAgentPanel } from "./agent-panel.js";
+import { EditHistory, typingGroup } from "./edit-history.js";
+import {createImagePreview} from "./image-preview.js";
+import {createSqlConsole} from "./sql-console.js";
 
 const app=$("#app"), overlay=$("#overlay"), toastHost=$("#toast");
 const native = window.__TAURI__;
@@ -15,11 +19,15 @@ const standalone=location.search.includes("standalone=1");
 const externalOps=new Set(["list","read","save","history","change"]);
 const invoke=(command,params={})=>standalone&&externalOps.has(command)?
   native.core.invoke("standalone_request",{command,parameters:params}):native.core.invoke(command,params);
+const agentPanel=createAgentPanel(invoke,toast,{prepare:prepareAgentEdit,apply:applyAgentEdit});
+const imagePreview=createImagePreview();
+const sqlConsole=createSqlConsole(runDatabaseSql);
 const tab=path=>({path, trail:[path], index:0, split:null, pinned:false});
+const editorChords=new Set(["a","b","c","i","u","v","x","y","z","shift:z"]);
 const defaultPrefs=()=>({view:"grid",sort:"manual",descending:false,folderFirst:true,order:{},visited:{},pinned:[],comments:{},
   newType:"remember",lastNewType:"doc",startup:"last",lastPath:"",standaloneCollapsed:false,theme:"system",animation:"reduced",
   interfaceFont:"system",interfaceSize:"normal",documentFont:"system",documentSize:"normal",codeFont:"system",pageWidth:"default",backToTitle:true,autoSpace:false,
-  titleSize:"normal",docInfo:true,outline:"left",docTheme:"feishu",customDocumentSize:"16",quickName:"",quickFolder:"",webSearch:"google",
+  titleSize:"normal",docInfo:true,outline:"floating",docTheme:"feishu",customDocumentSize:"16",webSearch:"google",
   spellCheck:true,commentAuthor:"",keys:{}});
 const state={root:"",name:"Note",entries:[],trash:[],path:"",side:true,expanded:new Set(["","文档"]),tabs:[tab("")],active:0,closed:[],
   settings:"通用",prefs:defaultPrefs(),batch:new Set(),batching:false,scroll:new Map(),drafts:new Map(),find:false,findIndex:0,history:null,focus:false,
@@ -36,15 +44,18 @@ const name=path=>entryFor(path)?.name||stem(path);
 const isNote=entry=>["md","doc"].includes(entry?.kind);
 const outlineHeadings=".md-block:is(.md-kind-h1,.md-kind-h2,.md-kind-h3,.md-kind-h4,.md-kind-h5,.md-kind-h6),#body-rich :is(h1,h2,h3,h4,h5,h6)";
 const currentTab=()=>state.tabs[state.active];
-const rootKey=()=>"quiet-tauri:"+state.root;
+const rootKey=()=>"note-tauri:"+state.root;
 let toastTimer, searchCounter=0, navigating=false;
 let imageUrls=[];
+let markdownImages=new Map(),markdownImageOwner=null;
 let markdown=null;
 let database=null;
 let boardEditor=null;
+let cardPreviews=null;
 let markdownInsertIndex=0;
 let appliedWindowTheme;
 let workspaceEpoch=0, lastVaultActivity=0;
+let noteInput=null, noteTransaction=null;
 let loginPending=false;
 let folderPending=false;
 let composing=false, deferredFocusSave=false;
@@ -60,15 +71,36 @@ function savePrefs() {
   if(!state.vault)localStorage.setItem(rootKey(),JSON.stringify(state.prefs));
 }
 
+function readPrefs() {
+  const saved=localStorage.getItem(rootKey());
+  if(saved!==null)return JSON.parse(saved);
+  const suffix="-tauri:"+state.root;
+  const oldKey=Object.keys(localStorage).find(key=>key.endsWith(suffix));
+  if(oldKey===undefined)return null;
+  const prefs=JSON.parse(localStorage.getItem(oldKey));
+  localStorage.setItem(rootKey(),JSON.stringify(prefs));
+  return prefs;
+}
+
 function applyListing(listing, reset=false) {
   reset ||= Boolean(listing.locked)&&!state.locked;
   state.vault=Boolean(listing.vault);state.locked=Boolean(listing.locked);
   state.root=listing.root; state.name=listing.name||"资料库"; state.entries=listing.entries; state.trash=listing.trash;
   if(reset) {
+    sqlConsole.reset();
+    resetMarkdownImages();
     workspaceEpoch++;
+    agentPanel.reset();
     let prefs;
-    try { prefs=state.vault?null:JSON.parse(localStorage.getItem(rootKey())); } catch { prefs=null; }
-    state.prefs=Object.assign(defaultPrefs(),prefs);
+    try { prefs=state.vault?null:readPrefs(); } catch { prefs=null; }
+    const defaults=defaultPrefs();
+    for(const key of Object.keys(defaults)){
+      if(prefs&&Object.hasOwn(prefs,key))defaults[key]=prefs[key];
+    }
+    const shortcuts=defaults.keys;
+    defaults.keys=Object.fromEntries(editableShortcuts.filter(([key])=>shortcuts&&Object.hasOwn(shortcuts,key)&&!editorChords.has(shortcuts[key])).map(([key])=>[key,shortcuts[key]]));
+    if(["left","right"].includes(defaults.outline))defaults.outline="floating";
+    state.prefs=defaults;
     state.embeddedTables.clear();
     Object.assign(state,{path:"",active:0,tabs:[tab("")],closed:[],expanded:new Set(["","文档"]),drafts:new Map(),scroll:new Map(),batch:new Set(),batching:false,history:null,find:false});
   }
@@ -94,7 +126,7 @@ function referenceHtml(path) {
 function historyPanel() {
   if(!state.history)return "";
   return '<aside class="history-panel" aria-label="版本历史"><header><strong>版本历史</strong>'+iconButton("history-close","close","关闭版本历史")+'</header>'+
-    (state.history.length?state.history.map(item=>menuRow("history-preview",new Date(item.date).toLocaleString("zh-CN"),item.id)).join(""):'<p class="quiet-empty">暂无历史版本</p>')+'</aside>';
+    (state.history.length?state.history.map(item=>menuRow("history-preview",new Date(item.date).toLocaleString("zh-CN"),item.id)).join(""):'<p class="note-empty">暂无历史版本</p>')+'</aside>';
 }
 
 function resourcePreview(entry,preview) {
@@ -124,7 +156,8 @@ function surface(entry,draft) {
   if(entry.kind==="settings") return settingsContent(state);
   if(entry.kind==="image") return '<div class="image-view"><img data-image="'+esc(entry.path)+'" alt="'+esc(entry.name)+'"></div>';
   if(!draft) return '<div class="collection muted">正在打开文件…</div>';
-  if(draft.openError) return '<div class="collection"><p class="empty">'+esc(draft.openError)+'</p></div>';
+  if(draft.openError) return '<div class="collection"><p class="empty">'+esc(draft.openError)+'</p>'+
+    (entry.kind==="db"&&!state.vault?button("database-schema","表结构",{cls:"secondary"})+" "+button("database-sql","打开 SQL 控制台",{cls:"secondary"}):"")+'</div>';
   if(draft.preview&&["db","board"].includes(entry.kind))return resourcePreview(entry,draft.preview)+historyPanel();
   if(entry.kind==="board"||draft.embeddedBoard) return '<div id="board-editor" class="board-editor"></div>'+historyPanel();
   if(entry.kind==="db") return (draft.dbOwner?'<div class="reference db-back">'+button("open",icon("back",16)+" 返回正文",{value:draft.dbOwner,cls:"text-button"})+'</div>':"")+
@@ -134,7 +167,17 @@ function surface(entry,draft) {
     (state.find?findHtml(state.findMode,state.findRegex):"")+historyPanel();
 }
 
-function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
+function render({focus, query, replacement, restoreScroll=true, keepTree=false, reveal}={}) {
+  imagePreview.close();
+  if(state.menu?.mode==="outline")dismiss(false);
+  noteInput=null;
+  CSS.highlights?.delete("note-markdown-selection");
+  cardPreviews?.disconnect();
+  cardPreviews=null;
+  const viewed=currentEntry();
+  sqlConsole.keepOpen(state.signedIn&&!state.locked&&!viewed?.locked&&viewed?.kind==="db"?viewed.path:null);
+  const imageOwner=state.signedIn&&!state.locked&&!viewed?.locked&&viewed?.kind==="md"?viewed.path:null;
+  if(markdownImageOwner!==imageOwner)resetMarkdownImages(imageOwner);
   if(!state.signedIn){
     for(const url of imageUrls)URL.revokeObjectURL(url);
     imageUrls=[];markdown=null;database=null;boardEditor=null;
@@ -173,7 +216,8 @@ function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
   imageUrls=[];
   const navigation=entry.kind==="settings"?"":standalone?'<header class="topbar"><div class="crumb"><strong>'+esc(entry.name)+'</strong></div>'+
     iconButton("open-markdown","folder","打开 Markdown 文件 (Ctrl+O)")+
-    iconButton("comments","comment","全文评论")+iconButton("context","more","更多",entry.path)+'</header>':chrome(state,entry,name);
+    (state.prefs.outline!=="hidden"?outlineToggle():"")+
+    iconButton("comments","comment","全文评论")+(protectedView()?"":agentToggle())+iconButton("context","more","更多",entry.path)+'</header>':chrome(state,entry,name);
   const rail=entry.kind==="settings"?settingsSidebar(state):standalone&&state.prefs.standaloneCollapsed?"":sidebar(state);
   const tree=$(".tree:not(.settings-tree)",app), treeScroll=tree?.scrollTop;
   const shell='<section class="shell">'+navigation+'<div class="panes">'+
@@ -188,6 +232,7 @@ function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
     const nextTree=$(".tree:not(.settings-tree)",app);
     if(nextTree&&treeScroll!==undefined)nextTree.scrollTop=treeScroll;
   }
+  agentPanel.mount(app,!protectedView(),entry.path,protectedView()?"":agentContext(),canAgentEdit());
   if(reveal!==undefined)treeRow(reveal)?.scrollIntoView({block:"nearest",inline:"nearest"});
   const pane=$("#main-pane");
   pane.scrollTop=state.scroll.get(entry.path)||0;
@@ -218,6 +263,7 @@ function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
       if(!file||current()!==draft)return null;
       return new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(file.bytes));
     },
+    sql:state.vault?null:openDatabaseSql,
     export:exportFile,
     save:saveCurrent
   }):null;
@@ -229,9 +275,8 @@ function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
     typewriter:draft.ui.typewriter,
     autoSpace:state.prefs.autoSpace,
     spellCheck:state.prefs.spellCheck,
-    change:text=>{mark(draft,text);if(state.find)updateFind();queueMicrotask(updateOutline);},
+    change:(text,edit)=>{changeNote(draft,text,edit);if(state.find)updateFind();queueMicrotask(updateOutline);},
     error:text=>toast(String(text)),
-    redraw:index=>{render({query:$("#find-query")?.value});if(Number.isInteger(index))markdown?.activate(index);},
     slash:(query,rect,index)=>{markdownInsertIndex=index; pop(markdownMenuRows(query),rect,{mode:"slash",focus:false});},
     dismissSlash:()=>{if(state.menu?.mode==="slash")dismiss(false);},
     refreshImages:()=>loadEditorImages(entry.path),
@@ -242,14 +287,15 @@ function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
       return invoke("put_markdown_asset",{document:entry.path,name:file.name||"粘贴图片.png",bytes});
     }
   }):null;
-  if(query && $("#find-query")) {$("#find-query").value=query;updateFind(0,false);}
+  if(query!==undefined&&$("#find-query")){$("#find-query").value=query;updateFind(0,false);}
+  if(replacement!==undefined&&$("#replace-query"))$("#replace-query").value=replacement;
   const drawing=draft?.embeddedBoard||(entry.kind==="board"?draft:null);
   boardEditor=drawing?.model&&!draft.preview?mountBoardEditor($("#board-editor"),drawing,{
     privateLibrary:protectedView(),
     name:()=>entry.name,
     change:scene=>{
       if(drawing===draft)updateModel(draft);
-      else mark(draft,updateEmbeddedBoard(draft.text,drawing.index,scene));
+      else changeNote(draft,updateEmbeddedBoard(draft.text,drawing.index,scene));
     },
     error:error=>toast(String(error.message||error)),
     notify:toast,
@@ -272,7 +318,10 @@ function render({focus, query, restoreScroll=true, keepTree=false, reveal}={}) {
     }).catch(error=>{if(img.isConnected) img.replaceWith(document.createTextNode(String(error)));});
   }
   if(markdown)loadEditorImages(entry.path);
-  if(entry.kind==="doc")void loadInlineBoardImages(entry.path);
+  if(entry.kind==="doc")void loadInlineBoardImages(entry.path,pane);
+  const split=currentTab().split;
+  if(entryFor(split)?.kind==="doc")void loadInlineBoardImages(split,$(".secondary-pane",app));
+  if(entry.kind==="folder")observeBoardCards(pane);
   updateOutline();
   if(focus?.startsWith("#board-editor"))$(focus)?.focus({preventScroll:true});
   syncSaveMark();
@@ -296,33 +345,60 @@ function applyAppearance(){
 }
 
 function updateOutline(){
-  const pane=$("#main-pane"), article=pane?.querySelector(".article");
-  const previous=pane?.querySelector(".doc-outline");
-  if(!article||state.prefs.outline==="hidden"||state.focus){previous?.remove();return;}
-  const headings=[...article.querySelectorAll(outlineHeadings)];
-  if(!headings.length){previous?.remove();return;}
-  const nav=previous||document.createElement("nav");
-  nav.className="doc-outline "+(state.prefs.outline==="right"?"outline-right":"");
-  nav.setAttribute("aria-label","文档大纲");
-  const labels=headings.map(heading=>heading.querySelector("textarea")?.value??heading.querySelector(".md-rendered")?.textContent??heading.textContent);
-  const signature=JSON.stringify(labels);
-  if(nav.dataset.labels!==signature){
-    nav.dataset.labels=signature;
-    nav.innerHTML=labels.map((label,index)=>button("outline-jump",esc(label||"无标题"),{value:index,title:label,cls:"text-button"})).join("");
+  const toggle=$('[data-action="outline-toggle"]',app);
+  if(toggle){
+    toggle.setAttribute("aria-haspopup","menu");
+    toggle.hidden=!$("#main-pane")?.querySelector(outlineHeadings);
   }
-  if(!previous)article.before(nav);
+}
+
+function showOutline(trigger){
+  const pane=$("#main-pane"),headings=$$(outlineHeadings,pane);
+  if(!headings.length)return;
+  if(state.menu?.mode==="outline"){dismiss();return;}
+  const md=currentEntry()?.kind==="md";
+  const blocks=md?parseMarkdown(current().preview?.text??current().text).blocks:[];
+  const rows=headings.map((heading,index)=>{
+    const block=blocks[Number(heading.dataset.mdIndex)];
+    const label=block?markdownHeadingLabel(heading.querySelector("textarea")?.value??block.text):heading.textContent.trim();
+    return {index,label:label||"无标题",level:Number((block?.kind??heading.tagName).slice(1))};
+  });
+  const base=rows.reduce((level,row)=>Math.min(level,row.level),6);
+  const top=pane.getBoundingClientRect().top;
+  const currentHeading=headings.findLastIndex(heading=>!heading.hidden&&heading.getBoundingClientRect().top<=top+24);
+  const markup=rows.map(({index,label,level})=>button("outline-jump",esc(label),{
+    value:index,cls:"menu-row outline-level-"+(level-base)+(index===currentHeading?" current":""),title:label
+  })).join("");
+  pop('<div class="outline-title" aria-hidden="true">文档目录</div>'+markup,trigger.getBoundingClientRect(),{mode:"outline",trigger});
+}
+
+function resetMarkdownImages(owner=null){
+  for(const asset of markdownImages.values())if(asset.url)URL.revokeObjectURL(asset.url);
+  markdownImages=new Map();markdownImageOwner=owner;
 }
 
 function loadEditorImages(path,container=document){
+  if(markdownImageOwner!==path)resetMarkdownImages(path);
+  const cache=markdownImages;
   return Promise.all($$("[data-md-asset]:not([src])",container).map(img=>{
     if(img.dataset.loading)return img.loadingAsset;
     img.dataset.loading="1";
-    let url=img.dataset.mdAsset;
-    try{url=decodeURIComponent(url);}catch{}
-    img.loadingAsset=invoke("markdown_image",{document:path,url}).then(async bytes=>{
-      if(!img.isConnected)return;
-      const object=URL.createObjectURL(new Blob([bytes instanceof ArrayBuffer?bytes:new Uint8Array(bytes)]));
-      imageUrls.push(object);img.src=object;
+    let assetPath=img.dataset.mdAsset;
+    try{assetPath=decodeURIComponent(assetPath);}catch{}
+    let asset=cache.get(assetPath);
+    if(!asset){
+      asset={url:null};
+      asset.promise=invoke("markdown_image",{document:path,url:assetPath}).then(bytes=>{
+        if(markdownImages!==cache)return null;
+        asset.url=URL.createObjectURL(new Blob([bytes instanceof ArrayBuffer?bytes:new Uint8Array(bytes)]));
+        return asset.url;
+      }).catch(error=>{cache.delete(assetPath);throw error;});
+      cache.set(assetPath,asset);
+    }
+    if(asset.url)img.src=asset.url;
+    img.loadingAsset=asset.promise.then(async url=>{
+      if(!url||!img.isConnected||markdownImages!==cache)return;
+      if(!img.hasAttribute("src"))img.src=url;
       await img.decode().catch(()=>{});
     }).catch(()=>{if(img.isConnected)img.replaceWith(document.createTextNode(img.alt+"（图片不可用）"));});
     return img.loadingAsset;
@@ -332,28 +408,57 @@ function loadEditorImages(path,container=document){
 function loadInlineBoardImages(path,container=document){
   return Promise.all($$(".embedded-drawing[data-board-json]",container).map(async board=>{
     const image=$(".embedded-drawing-preview",board);
-    if(!image)return;
-    const scene=reconcileScene(JSON.parse(board.dataset.boardJson));
-    const files=new Set(scene.elements.filter(item=>item.type==="image"&&!item.isDeleted).map(item=>scene.files[item.fileId]));
-    let updated=false;
-    await Promise.all([...files].map(async file=>{
-      if(!file?.path||file.dataURL)return;
-      const ext=String(file.path).split(".").at(-1).toLowerCase();
-      const mime={png:"image/png",gif:"image/gif",jpg:"image/jpeg",jpeg:"image/jpeg",webp:"image/webp"}[ext];
-      if(!mime)return;
-      try{
-        const bytes=await invoke("markdown_image",{document:path,url:file.path});
-        const content=new Blob([bytes instanceof ArrayBuffer?bytes:new Uint8Array(bytes)],{type:mime});
-        file.dataURL=await new Promise((resolve,reject)=>{
-          const reader=new FileReader();
-          reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);
-          reader.readAsDataURL(content);
-        });
-        updated=true;
-      }catch{}
-    }));
-    if(updated&&image.isConnected){image.src=boardPreview(scene);await image.decode().catch(()=>{});}
+    if(image)await renderBoardImage(image,reconcileScene(JSON.parse(board.dataset.boardJson)),path);
   }));
+}
+
+async function renderBoardImage(image,scene,path){
+  if(!image.isConnected)return;
+  if(!image.hasAttribute("src")){
+    const preview=boardPreview(scene);
+    if(!preview)return;
+    image.src=preview;
+  }
+  image.hidden=false;
+  const files=new Set(scene.elements.filter(item=>item.type==="image"&&!item.isDeleted).map(item=>scene.files[item.fileId]));
+  const updates=await Promise.all([...files].map(async file=>{
+    if(!file?.path||file.dataURL)return false;
+    const ext=String(file.path).split(".").at(-1).toLowerCase();
+    const mime={png:"image/png",gif:"image/gif",jpg:"image/jpeg",jpeg:"image/jpeg",webp:"image/webp"}[ext];
+    if(!mime)return false;
+    try{
+      const bytes=await invoke("markdown_image",{document:path,url:file.path});
+      const content=new Blob([bytes instanceof ArrayBuffer?bytes:new Uint8Array(bytes)],{type:mime});
+      file.dataURL=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);
+        reader.readAsDataURL(content);
+      });
+      return true;
+    }catch{return false;}
+  }));
+  if(!image.isConnected)return;
+  if(updates.includes(true))image.src=boardPreview(scene);
+  await image.decode().catch(()=>{});
+}
+
+function observeBoardCards(pane){
+  const images=$$("[data-board-preview]",pane);
+  if(!images.length)return;
+  cardPreviews=new IntersectionObserver((entries,observer)=>{
+    for(const {isIntersecting,target} of entries){
+      if(!isIntersecting||!target.isConnected)continue;
+      observer.unobserve(target);
+      const image=$("[data-board-preview]",target),path=image.dataset.boardPreview;
+      const kind=entryFor(path)?.kind;
+      void invoke("read",{path}).then(({text})=>{
+        if(!target.isConnected)return;
+        const scene=kind==="doc"?firstEmbeddedBoard(text):reconcileScene(JSON.parse(text));
+        if(scene)return renderBoardImage(image,scene,path);
+      }).catch(()=>{});
+    }
+  },{root:pane});
+  for(const image of images)cardPreviews.observe(image.closest(".preview"));
 }
 
 function syncSaveMark() {
@@ -374,12 +479,14 @@ async function load(path,reload=false) {
   const entry=entryFor(path);
   if(!entry || entry.locked || ["folder","settings","image"].includes(entry.kind)) return;
   const cached=state.drafts.get(path);
+  if(reload&&markdownImageOwner===path)resetMarkdownImages(path);
   if(cached?.dirty&&!reload) return;
   try {
     const stored=await invoke("read",{path});
     if(epoch!==workspaceEpoch)return;
     if(cached?.revision===stored.revision&&!reload&&!cached.openError) return;
     const draft={...stored,path,baseline:stored.text,dirty:false,error:"",saved:false,ui:cached?.ui||{},pending:null,fresh:cached?.fresh||false};
+    if(cached&&cached.text!==stored.text)delete draft.ui.editHistory;
     if(entry.kind==="board") {
       draft.model=reconcileScene(JSON.parse(stored.text));
       draft.board={};
@@ -400,6 +507,82 @@ function mark(draft,text) {
   draft.dirty=Boolean(draft.pending)||text!==draft.baseline;
   if(!draft.dirty)draft.error="";
   syncSaveMark();
+}
+
+function bodyBookmark(editor=$("#body-source,#body-rich")){
+  if(markdown&&!editor)return markdown.bookmark();
+  if(!editor)return null;
+  if(editor.id==="body-source")return {kind:"source",start:editor.selectionStart,end:editor.selectionEnd};
+  const selection=document.getSelection();
+  if(!selection?.rangeCount)return null;
+  const range=selection.getRangeAt(0);
+  if(!editor.contains(range.startContainer)||!editor.contains(range.endContainer))return null;
+  const prefix=document.createRange();
+  prefix.selectNodeContents(editor);
+  prefix.setEnd(range.startContainer,range.startOffset);
+  const start=prefix.toString().length;
+  return {kind:"rich",start,end:start+range.toString().length};
+}
+
+function changeNote(draft,text,{cursor=bodyBookmark(),group=null}={}){
+  if(draft.text===text)return;
+  if(noteTransaction!==draft)(draft.ui.editHistory??=new EditHistory()).record({text:draft.text,cursor},group);
+  mark(draft,text);
+}
+
+function editNoteTogether(callback){
+  const draft=current();
+  if(!draft||noteTransaction)return callback();
+  const before={text:draft.text,cursor:bodyBookmark()};
+  noteTransaction=draft;
+  try{return callback();}
+  finally{
+    noteTransaction=null;
+    if(before.text!==draft.text)(draft.ui.editHistory??=new EditHistory()).record(before);
+  }
+}
+
+function restoreBodyBookmark(cursor){
+  if(markdown){
+    if(cursor?.kind==="md")markdown.activate(cursor.index,cursor.start,cursor.end);
+    if(!document.activeElement?.matches("[data-md-edit]")){
+      markdown.focusStart();
+      if(!document.activeElement?.matches("[data-md-edit]"))$("#markdown-blocks")?.focus({preventScroll:true});
+    }
+    return;
+  }
+  const editor=$("#body-source,#body-rich");
+  if(!editor)return;
+  editor.focus({preventScroll:true});
+  if(editor.id==="body-source"){
+    if(cursor?.kind==="source")editor.setSelectionRange(cursor.start,cursor.end);
+    return;
+  }
+  if(cursor?.kind!=="rich")return;
+  const walker=document.createTreeWalker(editor,NodeFilter.SHOW_TEXT),range=document.createRange();
+  let length=0,startSet=false,endSet=false;
+  while(walker.nextNode()){
+    const node=walker.currentNode,next=length+node.length;
+    if(!startSet&&cursor.start<=next){range.setStart(node,cursor.start-length);startSet=true;}
+    if(startSet&&cursor.end<=next){range.setEnd(node,cursor.end-length);endSet=true;break;}
+    length=next;
+  }
+  if(!startSet){range.selectNodeContents(editor);range.collapse(false);}
+  else if(!endSet)range.setEnd(editor,editor.childNodes.length);
+  document.getSelection()?.removeAllRanges();
+  document.getSelection()?.addRange(range);
+}
+
+function undoNote(redo){
+  const draft=current();
+  if(!draft?.ui||!isNote(currentEntry())||draft.ui.reading||draft.preview||draft.openError||draft.embeddedBoard)return false;
+  const previous=draft.ui.editHistory?.step({text:draft.text,cursor:bodyBookmark()},redo);
+  if(previous){
+    mark(draft,previous.text);
+    render({query:$("#find-query")?.value,replacement:$("#replace-query")?.value});
+    restoreBodyBookmark(previous.cursor);
+  }
+  return true;
 }
 function updateModel(draft) {mark(draft,JSON.stringify(draft.model));}
 
@@ -431,6 +614,7 @@ function commitEditing(){
 }
 
 async function saveCurrent(){
+  current()?.ui?.editHistory?.stopGrouping();
   if(commitEditing()&&!await flush())saveProblem(current());
 }
 
@@ -477,7 +661,18 @@ function changeTreeBranch(path,expand,recursive=false) {
     if(expand)state.expanded.add(folder);else state.expanded.delete(folder);
   }
   render();
-  treeRow(path)?.querySelector(".tree-toggle")?.focus({preventScroll:true});
+  const row=treeRow(path);
+  row?.querySelector(".tree-toggle")?.focus({preventScroll:true});
+  if(expand&&row?.nextElementSibling?.matches(".tree-branch")){
+    const motion=matchMedia("(prefers-reduced-motion: no-preference)").matches;
+    animateTree(row.nextElementSibling,[{opacity:.2,transform:motion?"translateY(-6px)":"none"},{opacity:1,transform:"none"}]);
+  }
+}
+
+function animateTree(element,keyframes){
+  if(state.prefs.animation==="full"){
+    element?.animate(keyframes,{duration:200,easing:"ease-out"});
+  }
 }
 
 function setPath(path,record) {
@@ -505,6 +700,7 @@ async function navigate(path,{background=false,record=true,focus,sidebarFolder=f
   }
   navigating=true;
   try {
+    const previousPath=state.path;
     if(path!==state.path && !await ready()) return;
     if(epoch!==workspaceEpoch)return;
     dismiss(false);
@@ -520,6 +716,9 @@ async function navigate(path,{background=false,record=true,focus,sidebarFolder=f
     if(epoch!==workspaceEpoch)return;
     // Keep the sidebar button mounted between the two clicks of a folder double-click.
     render({focus,restoreScroll:false,keepTree:sidebarFolder&&!treeChanged,reveal:path===SETTINGS?undefined:path});
+    if(path!==previousPath&&path!==SETTINGS){
+      animateTree(treeRow(path),[{backgroundColor:"transparent"},{backgroundColor:"var(--hover)"}]);
+    }
     if(!focus){
       if(markdown)markdown.focusStart();
       else if(currentEntry()?.kind==="board")$("#board-editor canvas")?.focus({preventScroll:true});
@@ -559,20 +758,33 @@ async function navigateHistory(step) {
 function dismiss(restore=true) {
   if(restore&&state.dialog?.transaction&&state.dialog.running)return;
   const focus=state.dialog?.focus||state.menu?.focus;
+  state.menu?.trigger?.setAttribute("aria-expanded","false");
   state.dialog=null;state.menu=null;overlay.textContent="";
   if(restore&&focus?.isConnected) focus.focus({preventScroll:true});
 }
 
-function pop(html,rect,{mode="",focus=true}={}) {
-  const previous=state.menu?.focus||document.activeElement;
-  state.dialog=null;state.menu={mode,focus:previous};
-  overlay.innerHTML='<div class="popup" role="menu">'+(html||'<p class="quiet-empty">无匹配项目</p>')+'</div>';
+function pop(html,rect,{mode="",focus=true,trigger}={}) {
+  const previous=trigger||state.menu?.focus||document.activeElement;
+  state.menu?.trigger?.setAttribute("aria-expanded","false");
+  state.dialog=null;state.menu={mode,focus:previous,trigger};
+  const outline=mode==="outline";
+  overlay.innerHTML='<div class="popup'+(outline?' outline-popup':'')+'"'+(outline?' aria-label="文档目录"':'')+' role="menu">'+
+    (html||'<p class="note-empty">无匹配项目</p>')+'</div>';
   const panel=$(".popup");
-  const left=Math.max(6,Math.min(rect.left,innerWidth-panel.offsetWidth-7));
+  if(outline){
+    for(const row of $$(".menu-row",panel))row.setAttribute("role","menuitem");
+    $(".menu-row.current",panel)?.setAttribute("aria-current","location");
+  }
+  const left=Math.max(6,Math.min(outline?rect.right-panel.offsetWidth:rect.left,innerWidth-panel.offsetWidth-7));
   const bottom=mode==="slash"?Math.min(rect.bottom+3,innerHeight-panel.offsetHeight-8):rect.bottom+4;
   const top=Math.max(6,bottom+panel.offsetHeight<=innerHeight?bottom:rect.top-panel.offsetHeight-4);
   panel.style.left=left+"px";panel.style.top=top+"px";
-  if(focus) $(".menu-row",panel)?.focus({preventScroll:true});
+  trigger?.setAttribute("aria-expanded","true");
+  if(focus){
+    const first=(outline?$(".menu-row.current",panel):null)||$(".menu-row",panel);
+    first?.focus({preventScroll:true});
+    if(outline)first?.scrollIntoView({block:"nearest"});
+  }
   else $(".menu-row",panel)?.classList.add("active");
 }
 
@@ -627,7 +839,7 @@ async function runSearch() {
     if(request!==searchCounter||state.dialog!==dialog) return;
     dialog.index=0;
     $("#search-results").innerHTML=rows.length?rows.map((row,index)=>button("open","<strong>"+esc(row.name)+"</strong><small>"+esc(row.excerpt||row.path)+"</small>",{value:row.path,cls:"result"+(index===0?" active":"")})).join(""):
-      '<p class="quiet-empty">未找到匹配的文档</p>';
+      '<p class="note-empty">未找到匹配的文档</p>';
   } catch(error) {
     if(state.dialog===dialog) $("#search-results").textContent=String(error);
   }
@@ -649,7 +861,8 @@ function searchKey(event) {
 
 function newMenu(path,rect) {
   state.newFolder=path;
-  pop((state.vault?["doc","md","board","folder"]:["doc","md","db","board","folder"]).map(kind=>menuRow("create",names[kind],kind,"",kind)).join("")+divider+
+  pop((state.vault?["doc","md","board","folder"]:["doc","md","db","board","folder"]).map(kind=>
+    button("create",resourceIcon({kind})+'<span>'+esc(names[kind])+'</span>',{value:kind,cls:"menu-row"})).join("")+divider+
     menuRow("import","导入文件…",path)+(state.vault?menuRow("vault-lock","锁定资料库"):menuRow("open-markdown","打开 Markdown 文件…","","Ctrl+O")),rect);
 }
 
@@ -739,25 +952,38 @@ async function create(kind,folder,name=uniqueName(folder,kind)) {
   }
 }
 
-async function quickNote(){
-  if(!await ready())return;
-  const now=new Date(), pad=value=>String(value).padStart(2,"0");
-  const values={YYYY:now.getFullYear(),MM:pad(now.getMonth()+1),DD:pad(now.getDate()),HH:pad(now.getHours()),mm:pad(now.getMinutes()),ss:pad(now.getSeconds())};
-  const expand=value=>value.replace(/\[([^\]]*)\]|YYYY|MM|DD|HH|mm|ss/g,(part,literal)=>literal??String(values[part]));
-  let folder="";
-  for(const part of state.prefs.quickFolder.split(/[\\/]/).map(part=>part.trim()).filter(Boolean)){
-    const label=expand(part), existing=children(state,folder,false).find(item=>item.kind==="folder"&&item.name.toLowerCase()===label.toLowerCase());
-    folder=existing?.path??await apiChange("create:folder",folder,label);
-    await refresh();
-  }
-  const base=expand(state.prefs.quickName.trim())||uniqueName(folder,"doc");
-  let title=base;
-  for(let n=2;children(state,folder,false).some(item=>item.kind==="doc"&&item.name.toLowerCase()===title.toLowerCase());n++)title=base+" "+n;
-  await create("doc",folder,title);
-}
-
 function selectedText(){
   return markdown?.selectedText()||document.getSelection()?.toString()||"";
+}
+
+function selectDocumentBody(){
+  if(markdown?.selectAll())return true;
+  const body=$("#main-pane :is(#body-source,#body-rich,#markdown-blocks)");
+  if(!body)return false;
+  if(body instanceof HTMLTextAreaElement){
+    body.focus({preventScroll:true});
+    body.select();
+  }else{
+    body.focus({preventScroll:true});
+    const range=document.createRange();
+    range.selectNodeContents(body);
+    const selection=document.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  return true;
+}
+
+function deleteDocumentSelection(){
+  if(markdown?.deleteSelection())return true;
+  const body=$("#main-pane #body-rich[contenteditable=true]"),selection=document.getSelection();
+  if(!body||!selection?.rangeCount||selection.isCollapsed)return false;
+  const range=selection.getRangeAt(0).cloneRange();
+  if(!body.contains(range.startContainer)||!body.contains(range.endContainer))return false;
+  body.focus({preventScroll:true});
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return document.execCommand("delete");
 }
 
 const passwordField=(name,label,{pin=false,required=true}={})=>'<label>'+esc(label)+
@@ -885,30 +1111,77 @@ async function configureAgent(){
     passwordField("apiKey",config.has_key?"API Key（留空保留已保存的密钥）":"API Key（本机服务可留空）",{required:false})+
     (config.has_key?'<label class="db-tick"><input type="checkbox" name="clearKey">删除已保存的 API Key</label>':"")+
     '<p>支持兼容 OpenAI Chat Completions 的 API 基址或完整地址。密钥用'+(IS_MAC?"Mac 钥匙串":"当前 Windows 用户凭据")+'加密存储。</p>',async data=>{
-    await invoke("save_agent_settings",{modelName:String(data.get("modelName")),apiUrl:String(data.get("apiUrl")),
+    const saved=await invoke("save_agent_settings",{modelName:String(data.get("modelName")),apiUrl:String(data.get("apiUrl")),
       apiKey:data.get("apiKey")||null,clearKey:data.has("clearKey")});
+    agentPanel.setConfig(saved);
     toast("已保存 Agent 配置");
   },{confirm:"保存"});
 }
 
-async function agentDialog(test=false,text=""){
+function agentContext(withSelection=false){
+  const entry=currentEntry();
+  if(!isNote(entry)||current()?.openError)return "";
+  const selection=withSelection?selectedText():"";
+  return selection||(entry.kind==="md"?current()?.text:$("#body-rich")?.innerText)||"";
+}
+
+function canAgentEdit(){
+  const draft=current();
+  return state.signedIn&&!state.locked&&!protectedView()&&isNote(currentEntry())&&Boolean(draft?.revision)&&
+    !draft.ui?.reading&&!draft.preview&&!draft.embeddedBoard&&!draft.openError;
+}
+
+async function prepareAgentEdit(){
+  if(!canAgentEdit()||!commitEditing())throw Error("当前文档无法授权修改。");
+  const draft=current(),epoch=workspaceEpoch;
+  if(!await flush(draft))throw Error("请先处理文档的保存冲突，再交给 Agent 修改。");
+  if(epoch!==workspaceEpoch||draft!==current()||!canAgentEdit())throw Error("当前文档已切换，请重新授权。");
+  if(draft.dirty)throw Error("正文仍有未保存的修改，请保存后再授权。");
+  return {draft,epoch,text:draft.text,revision:draft.revision,format:currentEntry().kind};
+}
+
+async function openDatabaseSql(schema=false,table){
+  const draft=current(),entry=currentEntry();
+  if(entry?.kind!=="db"||entry.locked||state.vault||draft?.preview||!await ready())return;
+  if(draft!==current())return;
+  sqlConsole.show(entry.path,draft?.revision??null,schema,table);
+}
+
+async function runDatabaseSql(target,sql,allowWrite){
+  const draft=current(),epoch=workspaceEpoch;
+  if(state.path!==target.path||currentEntry()?.locked||!state.signedIn||state.locked||state.vault)throw Error("请先打开要操作的数据库。");
+  const response=await invoke("database_sql",{path:target.path,sql,allowWrite,revision:target.revision});
+  if(response.written&&epoch===workspaceEpoch&&draft===current()){
+    const dbOwner=draft?.dbOwner;
+    await load(target.path,true);
+    if(epoch===workspaceEpoch&&state.path===target.path){
+      if(dbOwner&&current())current().dbOwner=dbOwner;
+      render();
+    }
+  }
+  return response;
+}
+
+async function applyAgentEdit(target,text){
+  const {draft}=target;
+  if(target.epoch!==workspaceEpoch||draft!==current()||!canAgentEdit()||draft.text!==target.text||draft.revision!==target.revision){
+    throw Error("文档在 Agent 回复前已修改或切换。请基于当前内容重新发送。");
+  }
+  if(target.format==="doc"&&!validNoteXml(text))throw Error("模型返回的 XML 格式无效，原文已保留。");
+  changeNote(draft,text,{cursor:null});
+  render();
+  if(!await flush(draft))throw Error("Agent 修改未能保存。请检查磁盘冲突或撤销本次修改。");
+}
+
+async function testAgent(){
   const config=await invoke("agent_settings");
   if(!config.model_name||!config.api_url){await configureAgent();return;}
-  const context=text.trim();
-  const sendable=!!context&&new TextEncoder().encode(context).length<=131072;
   const endpoint='<p>'+esc(config.model_name)+' · '+esc(new URL(config.api_url).host)+'</p>';
-  const prompt=test?'<p>发送「请只回复 OK。」测试连接。</p>':
-    '<textarea class="field agent-input" name="prompt" required maxlength="4000" aria-label="问题" placeholder="输入你的问题"></textarea>'+
-    (sendable?'<label class="db-tick"><input type="checkbox" name="context"> 附上以下内容</label><pre class="agent-context">'+esc(context)+'</pre>':
-      (context?'<p>正文超过 128 KiB。可回到笔记选中一段较短的文字。</p>':""));
-  form(test?"测试 Agent 连接":"询问 Agent",endpoint+prompt,async data=>{
+  form("测试 Agent 连接",endpoint+'<p>发送「请只回复 OK。」测试连接。</p>',async()=>{
     const pending=state.dialog;
-    const result=await invoke("agent_chat",{prompt:test?"请只回复 OK。":String(data.get("prompt")),
-      context:sendable&&data.has("context")?context:null});
-    if(state.dialog!==pending)return;
-    if(test){toast("Agent 连接成功");return;}
-    form("Agent 回复",'<textarea class="field agent-result" readonly aria-label="回复">'+esc(result)+'</textarea>',async()=>{await navigator.clipboard.writeText(result);toast("已复制回复");},{confirm:"复制"});
-  },{confirm:test?"测试连接":"发送问题"});
+    await invoke("agent_chat",{prompt:"请只回复 OK。",context:null});
+    if(state.dialog===pending)toast("Agent 连接成功");
+  },{confirm:"测试连接"});
 }
 
 
@@ -1005,14 +1278,15 @@ function saveProblem(draft) {
   $('[data-action="save-retry"]').focus();
 }
 
-function updateFind(step=0,select=false) {
+function updateFind(step=0,select=false,reset=step===0) {
   if(!$("#find-query")) return;
   CSS.highlights?.delete("note-find");
   $(".find-current")?.classList.remove("find-current");
   let matches;
   try{matches=noteMatches();$("#find-query").removeAttribute("aria-invalid");}
   catch{ $("#find-query").setAttribute("aria-invalid","true");$("#match-count").textContent="正则无效";return;}
-  if(step===0)state.findIndex=0;
+  if(reset)state.findIndex=0;
+  else if(!step)state.findIndex=Math.min(state.findIndex,Math.max(0,matches.length-1));
   if(matches.length&&step)state.findIndex=(state.findIndex+matches.length+step)%matches.length;
   $("#match-count").textContent=matches.length?(state.findIndex+1)+" / "+matches.length:"0 / 0";
   const match=matches[state.findIndex];
@@ -1030,19 +1304,25 @@ function noteMatches(){
 
 function openFind(mode){
   if(!isNote(currentEntry())||!current()?.ui)return;
-  if(!state.find)state.findBookmark=markdown?.bookmark()||null;
+  if(!state.find)state.findBookmark=bodyBookmark();
+  const source=$("#body-source");
+  const activeEditor=document.activeElement?.closest("#body-rich,#body-source,#markdown-blocks");
+  const selected=activeEditor?(source?source.value.slice(source.selectionStart,source.selectionEnd):selectedText()):"";
+  const query=$("#find-query")?.value??(/\r|\n/.test(selected)?"":selected);
+  const replacement=$("#replace-query")?.value;
   if(markdown)current().ui.mdActive=null;
-  const query=$("#find-query")?.value;
   state.find=true;state.findMode=mode;
-  render({focus:mode==="replace"&&query?"#replace-query":"#find-query",query});
+  const focus=mode==="replace"&&query?"#replace-query":"#find-query";
+  render({focus,query,replacement});
+  $(focus)?.select();
 }
 
 function closeFind(){
   const previous=state.findBookmark;
   CSS.highlights?.delete("note-find");
   state.find=false;state.findBookmark=null;
-  render({focus:"#body-source, #body-rich"});
-  if(previous)markdown?.activate(previous.index,previous.offset);
+  render();
+  restoreBodyBookmark(previous);
 }
 
 async function printNote(exportPdf){
@@ -1145,9 +1425,15 @@ async function handle(action,value,control,event) {
     case "open-library-backup":closeMenu();await openLibraryBackup();break;
     case "show-recovery-code":closeMenu();await showRecoveryCode();break;
     case "import-recovery-profile":closeMenu();importRecoveryProfile();break;
-    case "outline-jump":
-      [...$("#main-pane").querySelectorAll(outlineHeadings)][Number(value)]?.scrollIntoView({block:"start",behavior:"instant"});break;
-    case "quick-note":closeMenu();await quickNote();break;
+    case "outline-toggle":showOutline(control);break;
+    case "outline-jump":{
+      const pane=$("#main-pane"),index=Number(value),heading=$$(outlineHeadings,pane)[index];
+      closeMenu();
+      if(heading?.hidden&&heading.dataset.mdIndex!==undefined)markdown?.revealHeading(Number(heading.dataset.mdIndex));
+      pane.focus({preventScroll:true});
+      $$(outlineHeadings,pane)[index]?.scrollIntoView({block:"start",behavior:"instant"});
+      break;
+    }
     case "copy-cli":
       await navigator.clipboard.writeText('.\\note.exe --cli --library "<资料库完整路径>" ls | Out-Host');toast("已复制 CLI 命令");break;
     case "file-encrypt":closeMenu();await globalFileDialog("encrypt",value);break;
@@ -1172,16 +1458,21 @@ async function handle(action,value,control,event) {
       }
       break;
     case "agent-config":closeMenu();await configureAgent();break;
-    case "agent-test":closeMenu();if(!state.vault)await agentDialog(true);break;
-    case "agent-chat":{
+    case "database-sql":closeMenu();await openDatabaseSql();break;
+    case "database-schema":closeMenu();await openDatabaseSql(true);break;
+    case "agent-test":closeMenu();if(!state.vault)await testAgent();break;
+    case "agent-toggle":case "agent-chat":{
       if(protectedView())break;
-      const text=selectedText()||(entry?.kind==="md"?draft?.text:$("#body-rich")?.innerText)||"";
-      closeMenu();await agentDialog(false,text);break;
+      const text=agentContext(true);
+      closeMenu();
+      if(action==="agent-toggle"&&agentPanel.visible)agentPanel.close();
+      else await agentPanel.show(text);
+      break;
     }
     case "web-search":
       closeMenu();await invoke("web_search",{provider:state.prefs.webSearch,query:value});break;
     case "copy-selection":
-      closeMenu();await navigator.clipboard.writeText(value);break;
+      dismiss();await navigator.clipboard.writeText(markdown?.clipboardText(true)||value);break;
     case "print":case "export-pdf":await printNote(action==="export-pdf");break;
     case "find-mode":openFind(value);break;
     case "find-regex":state.findRegex=!state.findRegex;openFind(state.findMode);updateFind();break;
@@ -1202,6 +1493,7 @@ async function handle(action,value,control,event) {
       if(!definition)break;
       let candidate=state.prefs.keys[value]??value;
       form("修改快捷键",'<p>'+esc(definition[1])+'</p><input class="field" id="capture-shortcut" readonly aria-label="按下新的快捷键" value="'+esc(showShortcut(candidate))+'">',async()=>{
+        if(editorChords.has(candidate))throw Error("这个快捷键已保留给正文编辑。");
         const used=editableShortcuts.find(([key])=>key!==value&&(state.prefs.keys[key]??key)===candidate);
         if(candidate&&used)throw Error("这个快捷键已用于「"+used[1]+"」。");
         state.prefs.keys[value]=candidate;savePrefs();render();
@@ -1262,13 +1554,13 @@ async function handle(action,value,control,event) {
       markdown?.table({"md-table-row":"add-row","md-table-col":"add-col","md-table-drop-row":"drop-row","md-table-drop-col":"drop-col"}[action],Number(value));break;
     case "md-property-new":
       form("添加属性",field("name","属性名称")+'<div style="height:8px"></div>'+field("value","YAML 值"),async data=>{
-        mark(draft,setFrontMatter(draft.text,String(data.get("name")).trim(),String(data.get("value"))));
+        changeNote(draft,setFrontMatter(draft.text,String(data.get("name")).trim(),String(data.get("value"))));
         draft.ui.mdProps=true;render();
       },{confirm:"添加"});break;
     case "md-property-delete":{
       const prop=frontMatter(draft.text)?.props[Number(value)];
       if(prop)form("删除属性","<p>"+esc(prop.name)+"</p>",async()=>{
-        mark(draft,setFrontMatter(draft.text,prop.name,"",{existing:prop.name,remove:true}));render();
+        changeNote(draft,setFrontMatter(draft.text,prop.name,"",{existing:prop.name,remove:true}));render();
       },{confirm:"删除"});
       break;
     }
@@ -1439,7 +1731,7 @@ async function handle(action,value,control,event) {
       render({focus:draft.ui.reading?undefined:"#body-source"});break;
     case "add-property":
       form("添加属性",field("name","属性名称")+'<div style="height:8px"></div>'+field("value","属性值"),async data=>{
-        mark(draft,addProperty(draft.text,String(data.get("name")).trim(),String(data.get("value"))));
+        changeNote(draft,addProperty(draft.text,String(data.get("name")).trim(),String(data.get("value"))));
         render();$(".properties")?.setAttribute("open","");
       },{confirm:"添加"});break;
     case "slash": {
@@ -1449,15 +1741,7 @@ async function handle(action,value,control,event) {
     }
     case "insert":{
       closeMenu();
-      if(value==="database"){
-        const surrounding=parent(entry.path);
-        const candidate=uniqueName(surrounding,"db");
-        const path=await apiChange("create:db",surrounding,candidate);
-        if(current()!==draft)return;
-        const relative=relativeNote(entry.path,path);
-        applyFormat(value,true,relative);
-        await refresh();await openEmbeddedDatabase(entry.path,{src:relative});
-      }else applyFormat(value,true);
+      editNoteTogether(()=>applyFormat(value,true));
       if(value==="board"){
         const blocks=$$(".embedded-drawing",$("#body-rich"));
         const newest=blocks.findIndex(block=>block.querySelector('[data-action="embedded-board-open"][data-value=""]'));
@@ -1465,20 +1749,23 @@ async function handle(action,value,control,event) {
       }
       break;
     }
-    case "format":applyFormat(value,false);break;
+    case "format":editNoteTogether(()=>applyFormat(value,false));break;
     case "start-find":
       closeMenu();openFind("find");break;
     case "close-find":closeFind();break;
     case "find-prev":case "find-next":updateFind(action==="find-prev"?-1:1,true);break;
     case "replace-one":case "replace-all": {
       if(draft.ui.reading||draft.preview){toast("当前文档为只读。");break;}
-      const matches=noteMatches(), selection=action==="replace-all"?matches:matches.slice(state.findIndex,state.findIndex+1);
+      let matches;
+      try{matches=noteMatches();}catch{break;}
+      const index=state.findIndex;
+      const selection=action==="replace-all"?matches:matches.slice(index,index+1);
       if(markdown){
         const replacement=$("#replace-query").value.replace(/\r?\n/g," ");
         const text=[...selection].reverse().reduce((raw,match)=>raw.slice(0,match.from)+replacement+raw.slice(match.to),draft.text);
         markdown.replace(text);
       }else replaceMatches(selection,$("#replace-query").value);
-      updateFind();break;
+      state.findIndex=index;updateFind(0,false,false);break;
     }
     case "history":
       closeMenu();
@@ -1492,7 +1779,8 @@ async function handle(action,value,control,event) {
     case "exit-version":draft.preview=null;render();break;
     case "restore-version":
       form("恢复此版本","<p>当前内容会保存在版本历史中。</p>",async()=>{
-        mark(draft,draft.preview.text);if(!await flush(draft))throw Error(draft.error);draft.preview=null;
+        if(isNote(entry))changeNote(draft,draft.preview.text);else mark(draft,draft.preview.text);
+        if(!await flush(draft))throw Error(draft.error);draft.preview=null;
         if(["db","board"].includes(entry.kind))await load(entry.path,true);
         state.history=await invoke("history",{path:entry.path});render();
       },{confirm:"恢复"});break;
@@ -1536,13 +1824,15 @@ function dismissHistoryPanel(){
 }
 
 document.addEventListener("pointerdown",event=>{
+  current()?.ui?.editHistory?.stopGrouping();
   if(!event.target.closest(".history-panel"))dismissHistoryPanel();
   if(event.target.closest('[data-action="format"],[data-action="slash"],[data-action="insert"],[data-action="md-format"],[data-action="md-insert"]')) event.preventDefault();
-  if(state.menu&&!event.target.closest(".popup, [data-action='new'],[data-action='views'],[data-action='context'],[data-action='slash']")) {
+  if(state.menu&&!event.target.closest(".popup, [data-action='new'],[data-action='views'],[data-action='context'],[data-action='slash'],[data-action='outline-toggle']")) {
     const keepSlash=state.menu.mode==="slash"&&event.target.closest("#body-source,#body-rich,[data-md-edit]");
     if(!keepSlash)dismiss(false);
   }
 });
+window.addEventListener("resize",()=>{if(state.menu?.mode==="outline")dismiss();});
 document.addEventListener("click",event=>{
   const control=event.target.closest("button[data-action]");
   if(!control) {if(event.target.matches(".shade"))dismiss();return;}
@@ -1550,6 +1840,8 @@ document.addEventListener("click",event=>{
   handle(action,value,control,event).catch(error=>toast(String(error)));
 });
 document.addEventListener("dblclick",event=>{
+  const image=event.target.closest("#main-pane #markdown-editor img[data-md-asset]");
+  if(image){event.preventDefault();imagePreview.show(image);return;}
   const row=event.target.closest('.tree-line[data-folder="true"]');
   if(row&&!state.dialog&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&!event.metaKey&&
     !event.target.closest("button:not(.tree-open)")){
@@ -1574,7 +1866,7 @@ document.addEventListener("contextmenu",event=>{
   const text=event.target.closest("#markdown-editor,#body-rich")&&selectedText().trim();
   if(text&&!protectedView()){
     event.preventDefault();
-    pop(menuRow("copy-selection","复制",text)+menuRow("web-search","网页搜索",text),{top:event.clientY,bottom:event.clientY,left:event.clientX});
+    pop(menuRow("copy-selection","复制",markdown?.clipboardText()||text)+menuRow("web-search","网页搜索",text),{top:event.clientY,bottom:event.clientY,left:event.clientX});
     return;
   }
   if(protectedView()&&!row){event.preventDefault();return;}
@@ -1586,6 +1878,10 @@ document.addEventListener("contextmenu",event=>{
     pop(menuRow("pin-tab",tab.pinned?"取消固定":"固定标签页",index)+menuRow("close-tab","关闭标签页",index),rect);
   } else contextMenu(row.dataset.path??row.dataset.drag,rect,row.matches(".tree-line"));
 });
+
+for(const type of ["copy","cut","paste"]){
+  document.addEventListener(type,event=>markdown?.clipboard(event));
+}
 
 document.addEventListener("submit",async event=>{
   if(event.target.id==="comment-form"){
@@ -1615,13 +1911,28 @@ function editEvent(target) {
     const editor=target.matches("#body-source")?target:$("#body-rich");
     if(draft.ui.reading||draft.preview)return;
     if(editor.id==="body-rich")editor.classList.toggle("is-empty",!editor.textContent.trim()&&!editor.querySelector("hr,table,.task"));
-    mark(draft,readEditor(draft,entry,editor));
+    const previous=noteInput?.editor===editor?noteInput:null;
+    noteInput=null;
+    const group=previous?typingGroup(previous.type,editor.id,previous.cursor,bodyBookmark(editor)):null;
+    changeNote(draft,readEditor(draft,entry,editor),{cursor:previous?.cursor??bodyBookmark(editor),group});
+    updateOutline();
     const context=slashContext(false);
     if(context)pop(slashRows(context.query),context.anchor,{mode:"slash",focus:false});
     else if(state.menu?.mode==="slash")dismiss(false);
     if(state.find)updateFind();
   }
 }
+
+document.addEventListener("beforeinput",event=>{
+  const target=event.target,editor=target.closest("#main-pane :is(#body-source,#body-rich)");
+  if(event.cancelable&&(event.inputType==="historyUndo"||event.inputType==="historyRedo")&&
+    (editor||target.matches("#main-pane [data-md-edit],#main-pane .md-selection-input"))&&undoNote(event.inputType==="historyRedo")){
+    event.preventDefault();return;
+  }
+  if(editor&&(!event.isComposing||noteInput?.editor!==editor)){
+    noteInput={editor,cursor:bodyBookmark(editor),type:event.inputType};
+  }
+});
 
 document.addEventListener("input",event=>{
   const target=event.target;
@@ -1646,8 +1957,11 @@ document.addEventListener("change",event=>{
 });
 
 document.addEventListener("keydown",event=>{
-  if(event.isComposing||event.keyCode===229)return;
+  if(event.defaultPrevented||composing||event.isComposing||event.keyCode===229)return;
   const key=event.key.toLowerCase(), entry=currentEntry(), draft=current();
+  if((key==="enter"||key===" ")&&event.target.matches("#main-pane #markdown-editor img[data-md-asset]")){
+    event.preventDefault();imagePreview.show(event.target);return;
+  }
   if(key==="escape") {
     if(state.dialog||state.menu){dismiss();return;}
     if(state.find){closeFind();return;}
@@ -1663,12 +1977,32 @@ document.addEventListener("keydown",event=>{
   if(state.menu&&menuKey(event))return;
   if(state.dialog||!state.signedIn||(!state.root&&!standalone))return;
   if(state.locked)return;
+  if(["arrowleft","arrowright","arrowup","arrowdown","home","end","pageup","pagedown"].includes(key))draft?.ui?.editHistory?.stopGrouping();
+  const windowFocus=event.target===document.body||event.target===document.documentElement||event.target===app||event.target===$("#main-pane");
+  const bodyFocus=event.target.closest("#main-pane :is(#body-source,#body-rich,#markdown-blocks,[data-action=replace-one],[data-action=replace-all])")&&
+    !event.target.matches("[data-md-cell],[data-md-check]");
+  if((windowFocus||bodyFocus)&&(event.ctrlKey||event.metaKey)&&!event.altKey&&["z","y"].includes(key)&&undoNote(key==="y"||event.shiftKey)){
+    event.preventDefault();return;
+  }
+  if(windowFocus&&isNote(entry)){
+    if(key==="a"&&(event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&selectDocumentBody()){
+      event.preventDefault();return;
+    }
+    if((key==="delete"||key==="backspace")&&deleteDocumentSelection()){
+      event.preventDefault();return;
+    }
+  }
   if(event.target.id==="find-query"&&key==="enter"){event.preventDefault();updateFind(event.shiftKey?-1:1,true);return;}
+  if(key==="f3"&&isNote(entry)&&draft?.ui){
+    event.preventDefault();
+    if(state.find)updateFind(event.shiftKey?-1:1,true);else openFind("find");
+    return;
+  }
   if(markdown?.key(event))return;
   if(event.target.id==="title"&&key==="enter"){
     event.preventDefault();event.target.blur();if(markdown)markdown.activate(0,0);else $("#body-source,#body-rich")?.focus();return;
   }
-  if(markdownShortcut(event))return;
+  if(event.key===" "&&event.target.matches("#body-rich[contenteditable]")&&editNoteTogether(()=>markdownShortcut(event)))return;
   if(event.altKey&&["arrowleft","arrowright"].includes(key)){
     event.preventDefault();void navigateHistory(key==="arrowleft"?-1:1);return;
   }
@@ -1688,7 +2022,7 @@ document.addEventListener("keydown",event=>{
     else $(".tree-line.active .tree-open, .tree-open")?.focus();
     return;
   }
-  if(!event.ctrlKey||event.altKey)return;
+  if(!(event.ctrlKey||(IS_MAC&&event.metaKey))||event.altKey)return;
   const strong=event.shiftKey;
   const shortcuts={
     "j":()=>searchDialog(),
@@ -1698,7 +2032,6 @@ document.addEventListener("keydown",event=>{
     "w":async()=>{if(standalone){if(await ready())await invoke("exit");}else await closeTab(state.active);},
     "o":()=>invoke("open_markdown"),
     "n":()=>create(state.prefs.newType==="remember"?state.prefs.lastNewType:state.prefs.newType,entry.kind==="folder"?entry.path:parent(state.path)),
-    "shift:n":quickNote,
     "t":()=>handle("new-tab",undefined,app,event),
     "tab":()=>activateTab((state.active+1)%state.tabs.length),
     "shift:tab":()=>activateTab((state.active+state.tabs.length-1)%state.tabs.length),
@@ -1719,8 +2052,9 @@ document.addEventListener("keydown",event=>{
   if(standalone&&["n","j","t","tab"].includes(key))return;
   const chord=(strong?"shift:":"")+key;
   const binding=editableShortcuts.find(([id])=>(state.prefs.keys[id]??id)===chord)?.[0];
-  const run=shortcuts[binding||(!editableShortcuts.some(([id])=>id===chord)?chord:"")];
-  if(run){event.preventDefault();Promise.resolve(run()).catch(error=>toast(String(error)));}
+  const alias=chord==="h"&&(state.prefs.keys["shift:h"]??"shift:h")==="shift:h"?"shift:h":chord;
+  const run=shortcuts[binding||(!editableShortcuts.some(([id])=>id===chord)?alias:"")];
+  if(run){event.preventDefault();Promise.resolve().then(run).catch(error=>toast(String(error)));}
 });
 
 document.addEventListener("focusout",event=>{
@@ -1863,7 +2197,10 @@ for(const kind of ["pointerdown","keydown","wheel"]){
 }
 
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{
-  if(document.documentElement.dataset.theme==="system")void renderDiagrams();
+  if(document.documentElement.dataset.theme==="system"){
+    boardEditor?.redraw();
+    void renderDiagrams();
+  }
 });
 
 boot().catch(error=>{

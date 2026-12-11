@@ -504,7 +504,7 @@ fn collect(source: &Path, parent: &str, tree: &mut Tree, room: &mut usize, skipp
 fn entry(path: &str, node: &Node) -> Option<Entry> {
     let kind = if node.dir { "folder" } else { supported(path) };
     if hidden(path) || kind.is_empty() { return None; }
-    Some(Entry { path: path.into(), parent: parent(path).into(), name: workspace::display_name(Path::new(path), node.dir).into(), kind, modified: node.modified, created: node.created, excerpt: String::new(), encrypted:false, global_encryption:false, locked:false })
+    Some(Entry { path: path.into(), parent: parent(path).into(), name: workspace::display_name(Path::new(path), node.dir).into(), kind, modified: node.modified, created: node.created, excerpt: String::new(), board_preview:false, encrypted:false, global_encryption:false, locked:false })
 }
 fn check_folder(tree: &Tree, path: &str) -> Result<()> {
     if path.is_empty() || tree.items.get(path).is_some_and(|item| item.dir) { Ok(()) } else { Err("目标目录不存在。".into()) }

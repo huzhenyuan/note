@@ -32,7 +32,7 @@ function drawing(source,theme){
         secure:["secure","securityLevel","startOnLoad","htmlLabels","maxTextSize","maxEdges","suppressErrorRendering"]});
       activeTheme=theme;
     }
-    const {svg}=await mermaid.render("quiet-mermaid-"+(++sequence),source);
+    const {svg}=await mermaid.render("note-mermaid-"+(++sequence),source);
     return svg;
   });
   queue=task.catch(()=>{});

@@ -100,7 +100,7 @@ pub async fn open_markdown(app: AppHandle) -> Result<()> {
     .inner_size(940., 740.)
     .min_inner_size(480., 380.);
     #[cfg(windows)]
-    let builder = builder.drag_and_drop(false);
+    let builder = builder.drag_and_drop(false).browser_accelerator_keys(false);
     let created = builder.build();
     if let Err(err) = created {
         documents.remove(&label);

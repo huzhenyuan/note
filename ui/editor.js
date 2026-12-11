@@ -8,13 +8,15 @@ const blocks = [
   ["paragraph","普通文字",""],["h1","一级标题","# "],["h2","二级标题","## "],["h3","三级标题","### "],
   ["ul","无序列表","- "],["ol","有序列表","1. "],["task","任务","- [ ] "],["blockquote","引用","> "],
   ["pre","代码块","\u0060\u0060\u0060\n\n\u0060\u0060\u0060"],["hr","分隔线","---"],["table","表格","| 标题 | 标题 |\n| --- | --- |\n|  |  |"],
-  ["board","画板",""],["database","数据库",""]
+  ["board","画板",""]
 ];
 
 function parseXml(raw) {
-  const document = new DOMParser().parseFromString("<quiet>"+raw.replace(/^\ufeff?<\?xml[^?]*\?>/,"").replace(/^\ufeff/,"")+"</quiet>","text/xml");
+  const document = new DOMParser().parseFromString("<note>"+raw.replace(/^\ufeff?<\?xml[^?]*\?>/,"").replace(/^\ufeff/,"")+"</note>","text/xml");
   return document.querySelector("parsererror") ? null : document.documentElement;
 }
+
+export const validNoteXml=raw=>Boolean(parseXml(raw));
 
 function propertyList(root) {
   return [...(root?.querySelectorAll(":scope > properties > property") ?? [])].map(element=>({name:element.getAttribute("name"),text:element.textContent}));
@@ -200,7 +202,7 @@ export function renameXml(raw, value) {
   return raw.replace(/<title(?:\s[^>]*)?>[\s\S]*?<\/title>/,()=>"<title>"+esc(value)+"</title>");
 }
 
-const emptyBoard='{"type":"excalidraw","version":2,"source":"quiet-tauri","elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}';
+const emptyBoard='{"type":"excalidraw","version":2,"source":"note-tauri","elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}';
 
 function boardBlock(raw,index,height,readOnly=false){
   const scene=reconcileScene(JSON.parse(raw)),preview=boardPreview(scene);
@@ -220,6 +222,16 @@ function databaseBlock(attrs,readOnly){
 export function embeddedBoardAt(raw,index){
   const root=parseXml(raw);
   return root?.querySelectorAll('whiteboard[type="excalidraw"]')[index]?.textContent;
+}
+
+export function firstEmbeddedBoard(raw){
+  const root=parseXml(raw);
+  for(const block of root?.querySelectorAll('whiteboard[type="excalidraw"]')??[]){
+    try{
+      const scene=reconcileScene(JSON.parse(block.textContent));
+      if(scene.elements.some(element=>!element.isDeleted))return scene;
+    }catch{}
+  }
 }
 
 export function updateEmbeddedBoard(raw,index,model){
@@ -288,7 +300,7 @@ const inserts={
 };
 const commands={paragraph:"p",ul:"insertUnorderedList",ol:"insertOrderedList"};
 
-export function applyFormat(key, slash, source) {
+export function applyFormat(key, slash) {
   const input=$("#body-source");
   if(input && (slash||document.activeElement===input)) {
     const [, ,marker=""]=blocks.find(block=>block[0]===key)||[];
@@ -312,7 +324,6 @@ export function applyFormat(key, slash, source) {
   if(inserts[key]) document.execCommand("insertHTML",false,inserts[key]);
   else if(/^h[1-6]$/.test(key)||["paragraph","blockquote"].includes(key)) document.execCommand("formatBlock",false,commands[key]||key);
   else if(key==="board") document.execCommand("insertHTML",false,boardBlock(emptyBoard,"",360)+"<p><br></p>");
-  else if(key==="database"&&source) document.execCommand("insertHTML",false,databaseBlock({src:source,height:"260"})+"<p><br></p>");
   else document.execCommand(commands[key]||key);
   if(key==="task") {
     const span=$$(".task",body).find(task=>!previousTasks.includes(task))?.querySelector(".task-label");
@@ -361,7 +372,7 @@ export function findMatches(query, regex=false) {
   for(const node of input?[input]:nodes) {
     const text=input?input.value:node.data;
     const expression=new RegExp(regex?query:query.replace(/[.*+?^\x24{}()|[\]\\]/g,"\\$&"),"giu");
-    for(const match of text.matchAll(expression)) matches.push({input,node,index:match.index,length:match[0].length});
+    for(const match of text.matchAll(expression)) if(match[0].length)matches.push({input,node,index:match.index,length:match[0].length});
   }
   return matches;
 }
@@ -390,10 +401,9 @@ export function replaceMatches(matches, replacement) {
   for(const match of [...matches].reverse()) {
     if(match.input) {
       match.input.setRangeText(replacement,match.index,match.index+match.length,"preserve");
-      match.input.dispatchEvent(new Event("input",{bubbles:true}));
     }
     else match.node.replaceData(match.index,match.length,replacement);
   }
-  if(matches.length&&!matches[0].input) $("#body-rich")?.dispatchEvent(new Event("input",{bubbles:true}));
+  if(matches.length)(matches[0].input||$("#body-rich"))?.dispatchEvent(new Event("input",{bubbles:true}));
 }
 

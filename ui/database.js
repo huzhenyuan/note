@@ -122,7 +122,8 @@ export function mountDatabase(host,draft,actions){
       ctl("redo",icon("undo",16),"","icon db-redo "+(state.redo.length?"":"dim"),"重做")+
       ctl("fields","字段配置","","text-button")+vButton("filter","筛选"+(cfg.filter?.conds?.length?" "+cfg.filter.conds.length:""),cfg.filter?.conds?.length)+
       vButton("groups","分组",groups.length)+vButton("sorts","排序",cfg.sorts?.length)+vButton("height","行高",cfg.row_height&&cfg.row_height!=="short")+
-      vButton("colors","填色",cfg.colors?.length)+ctl("search",icon("search",16),"","icon","搜索记录")+ctl("more",icon("more"),"","icon","数据库更多操作")+'</div>'+
+      vButton("colors","填色",cfg.colors?.length)+ctl("search",icon("search",16),"","icon","搜索记录")+
+      (actions.sql?ctl("schema","表结构","","text-button")+ctl("sql","SQL","","text-button","打开 SQL 控制台"):"")+ctl("more",icon("more"),"","icon","数据库更多操作")+'</div>'+
       (searchOn?'<div class="filter-bar"><input id="db-query" class="field" aria-label="搜索记录" placeholder="搜索记录" value="'+esc(state.search)+'">'+ctl("clear-search","清除")+'</div>':"")+
       '<div class="data-wrap db-grid-wrap"><table class="data db-grid db-height-'+(heightLabels.some(([key])=>key===cfg.row_height)?cfg.row_height:"short")+'" role="grid" aria-label="'+esc(s.name)+'"><thead><tr><th>#</th>'+
       fields.map(f=>'<th>'+ctl("field-menu",'<span class="db-type">'+esc(fieldTypes[f.type]||"文本")+'</span>'+esc(f.name)+' <span class="faint">⌄</span>',f.id,"db-column-title","字段 "+f.name)+'</th>').join("")+
@@ -456,6 +457,8 @@ export function mountDatabase(host,draft,actions){
       case "more":menuAt([["new-table","添加数据表"],["new-view","添加视图"],["csv-import","导入 CSV"],
         ...(actions.privateLibrary?[]:[["csv","导出 CSV"],["markdown","复制为 Markdown 表格"]])],menuRect||origin);break;
       case "undo":case "redo":history(command==="redo");break;
+      case "sql":await actions.sql?.(false,s.name);break;
+      case "schema":await actions.sql?.(true,s.name);break;
       case "save":actions.save();break;
       case "open-note":await actions.openNote(value);break;
       case "csv":
@@ -534,6 +537,7 @@ export function mountDatabase(host,draft,actions){
   host.addEventListener("keydown",event=>{
     if(event.isComposing)return;
     const key=event.key.toLowerCase();
+    if(key==="tab"&&(event.ctrlKey||event.metaKey))return;
     const stop=()=>{event.preventDefault();event.stopPropagation();};
     if(menu&&key==="escape"){stop();closeMenu();return;}
     if(event.target.id==="db-query"){
@@ -548,7 +552,7 @@ export function mountDatabase(host,draft,actions){
     }
     const target=event.target.closest("[data-db-cell]");
     if(!target)return;
-    if(event.ctrlKey&&["z","y"].includes(key)){stop();history(key==="y"||event.shiftKey);return;}
+    if((event.ctrlKey||event.metaKey)&&!event.altKey&&["z","y"].includes(key)){stop();history(key==="y"||event.shiftKey);return;}
     if(!selected)choose(Number(target.dataset.y),Number(target.dataset.x));
     if(!selected)return;
     if(key==="enter"){stop();choose(selected.y+(event.shiftKey?-1:1),selected.x);return;}

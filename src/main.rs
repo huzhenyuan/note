@@ -146,6 +146,17 @@ fn read(path: String, session: State<'_, Session>) -> Result<workspace::Document
 }
 
 #[tauri::command]
+async fn database_sql(app: AppHandle, path: String, sql: String, allow_write: bool, revision: Option<String>) -> Result<note::database_sql::SqlResult> {
+    let generation = app.state::<access::Access>().generation();
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = app.state::<Session>();
+        let current = session.lock().unwrap();
+        app.state::<access::Access>().require(generation)?;
+        current.as_ref().ok_or(NO_LIBRARY)?.database_sql(&path, &sql, allow_write, revision.as_deref())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn image(path: String, session: State<'_, Session>) -> Result<tauri::ipc::Response> {
     Ok(tauri::ipc::Response::new(
         session
@@ -312,9 +323,7 @@ fn search(
 }
 
 fn override_library_root() -> Option<PathBuf> {
-    std::env::var_os("NOTE_HOME")
-        .or_else(|| std::env::var_os("QUIET_TAURI_HOME"))
-        .map(PathBuf::from)
+    std::env::var_os("NOTE_HOME").map(PathBuf::from)
 }
 
 #[tauri::command]
@@ -454,6 +463,7 @@ fn main() -> ExitCode {
                 native_theme,
                 list,
                 read,
+                database_sql,
                 image,
                 markdown_image,
                 editor_file,
@@ -473,6 +483,7 @@ fn main() -> ExitCode {
                 external::standalone_request,
                 printing::export_pdf,
                 agent::agent_chat,
+                agent::agent_edit,
                 agent::agent_settings,
                 agent::save_agent_settings,
                 agent::web_search,

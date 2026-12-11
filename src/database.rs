@@ -88,7 +88,7 @@ pub fn revision(path: &Path, main: &[u8]) -> Result<String> {
     }
 }
 
-fn quote(name: &str) -> String {
+pub(crate) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -103,6 +103,35 @@ fn exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
         [name],
         |row| row.get(0),
     )
+}
+
+pub(crate) fn metadata_table(
+    conn: &Connection,
+    current: &str,
+    legacy_pattern: &str,
+) -> rusqlite::Result<Option<String>> {
+    if exists(conn, current)? {
+        return Ok(Some(current.into()));
+    }
+    conn.query_row(
+        "SELECT CASE WHEN count(*) = 1 THEN min(name) END
+         FROM sqlite_schema WHERE type = 'table' AND name GLOB ?1",
+        [legacy_pattern],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn rename_metadata_table(
+    conn: &Connection,
+    current: &str,
+    legacy_pattern: &str,
+) -> rusqlite::Result<()> {
+    if let Some(name) = metadata_table(conn, current, legacy_pattern)? {
+        if name != current {
+            conn.execute_batch(&format!("ALTER TABLE {} RENAME TO {}", quote(&name), quote(current)))?;
+        }
+    }
+    Ok(())
 }
 
 fn columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
@@ -227,14 +256,14 @@ fn read_book(conn: &Connection) -> Result<Option<Book>> {
             .map_err(error)?;
         if sheet.records.iter().any(|row| row.id == 0) {
             return Err(format!(
-                "{} 中存在缺少 ID 的记录，请先在 Quiet 中保存该表。",
+                "{} 中存在缺少 ID 的记录，请先在 Note 中保存该表。",
                 sheet.name
             ));
         }
         book.sheets.push(sheet);
     }
     if book.sheets.is_empty() {
-        return Err("这个 Quiet 数据库没有可打开的数据表。".into());
+        return Err("这个 Note 数据库没有可打开的数据表。".into());
     }
     Ok(Some(book))
 }
@@ -350,14 +379,15 @@ pub(crate) fn write_connection(conn: &mut Connection, book: &Book, check: impl F
         .map_err(error)?;
     check()?;
     let previous = read_book(&tx)?;
+    rename_metadata_table(&tx, "_note_tauri_tables", "_*_tauri_tables").map_err(error)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS _tables (id INTEGER PRIMARY KEY,name TEXT,position INTEGER,next_auto INTEGER);
          CREATE TABLE IF NOT EXISTS _fields (id INTEGER PRIMARY KEY,table_id INTEGER,table_name TEXT,name TEXT,position INTEGER,type TEXT,options TEXT,description TEXT);
          CREATE TABLE IF NOT EXISTS _views (id INTEGER PRIMARY KEY,table_id INTEGER,table_name TEXT,name TEXT,position INTEGER,type TEXT,config TEXT);
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY,value TEXT);
-         CREATE TABLE IF NOT EXISTS _quiet_tauri_tables (id INTEGER PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS _note_tauri_tables (id INTEGER PRIMARY KEY);
          INSERT OR IGNORE INTO _meta VALUES ('format','2');
-         INSERT OR IGNORE INTO _meta VALUES ('app','Quiet Tauri');"
+         INSERT OR IGNORE INTO _meta VALUES ('app','Note');"
     ).map_err(error)?;
     if let Some(previous) = previous.as_ref() {
         for removed in previous
@@ -366,7 +396,7 @@ pub(crate) fn write_connection(conn: &mut Connection, book: &Book, check: impl F
             .filter(|sheet| !book.sheets.iter().any(|next| next.id == sheet.id))
         {
             if tx
-                .execute("DELETE FROM _quiet_tauri_tables WHERE id=?1", [removed.id])
+                .execute("DELETE FROM _note_tauri_tables WHERE id=?1", [removed.id])
                 .map_err(error)?
                 == 0
             {
@@ -424,7 +454,7 @@ fn apply_sheet(
         }
     } else {
         conn.execute_batch(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY,_order TEXT,_created_at TEXT,_updated_at TEXT,_created_by TEXT,_updated_by TEXT,_auto INTEGER)"))?;
-        conn.execute("INSERT INTO _quiet_tauri_tables VALUES (?1)", [sheet.id])?;
+        conn.execute("INSERT INTO _note_tauri_tables VALUES (?1)", [sheet.id])?;
     }
     let physical = columns(conn, &sheet.name)?;
     for field in &sheet.fields {
@@ -562,8 +592,8 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn quiet_024_sample_round_trip_when_supplied() {
-        let Some(source) = std::env::var_os("QUIET_REFERENCE_SQLITE") else {
+    fn note_024_sample_round_trip_when_supplied() {
+        let Some(source) = std::env::var_os("NOTE_REFERENCE_SQLITE") else {
             return;
         };
         let directory = tempfile::tempdir().unwrap();
@@ -616,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_schema_and_wal_conflict() {
+    fn note_schema_and_wal_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("project.sqlite");
         let book = Book {

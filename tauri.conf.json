@@ -1,11 +1,11 @@
 {
   "productName": "Note",
   "version": "0.1.0",
-  "identifier": "local.quiet.tauri.prototype",
+  "identifier": "local.note.app",
   "build": { "frontendDist": "ui" },
   "app": {
     "withGlobalTauri": true,
-    "windows": [{ "title": "Note", "width": 1240, "height": 820, "minWidth": 680, "minHeight": 480, "dragDropEnabled": false }],
+    "windows": [{ "title": "Note", "width": 1240, "height": 820, "minWidth": 680, "minHeight": 480, "dragDropEnabled": false, "browserAcceleratorKeys": false }],
     "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": false, "icon": ["icons/icon.ico", "icons/icon.icns", "icons/icon.png"] }

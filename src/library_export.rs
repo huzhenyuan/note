@@ -134,10 +134,13 @@ pub fn export(
 }
 
 fn trash_item(root: &Path, relative: &Path) -> Option<PathBuf> {
-    let trash = Path::new(".quiet-tauri").join("trash");
-    let mut parts = relative.strip_prefix(&trash).ok()?.components();
+    let mut parts = relative.components();
+    let metadata = parts.next()?.as_os_str();
+    if !workspace::is_metadata_name(metadata.to_str()?) || parts.next()?.as_os_str() != "trash" {
+        return None;
+    }
     let id = parts.next()?.as_os_str();
-    (parts.next()?.as_os_str() == "content").then(|| root.join(trash).join(id))
+    (parts.next()?.as_os_str() == "content").then(|| root.join(metadata).join("trash").join(id))
 }
 
 fn copy_directory(

@@ -216,16 +216,26 @@ export function textLines(ctx,text,maxWidth){
 }
 export const fontName=el=>el.fontFamily===3?"Consolas, monospace":el.fontFamily===1?"'Segoe Print','Microsoft YaHei UI',sans-serif":"'Segoe UI','Microsoft YaHei UI',sans-serif";
 const safeColor=value=>/^#[0-9a-f]{3,8}$/i.test(value||"")||value==="transparent"?value:"#242526";
+export function boardBackground(scene){
+  const color=scene.appState?.viewBackgroundColor;
+  if(/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(color||"")&&!/^#(?:fff|ffffff)$/i.test(color))return color;
+}
+
+function boardStroke(el,scene,themeInk){
+  const stroke=safeColor(el.strokeColor);
+  const behind=el.containerId?byId(scene,el.containerId)?.backgroundColor:el.backgroundColor;
+  return themeInk&&(!behind||behind==="transparent")&&/^#(?:242526|1e1e1e|0{3}|0{6})$/i.test(stroke)?themeInk(stroke):stroke;
+}
 const allowedRaster=data=>/^data:image\/(?:png|gif|jpe?g|webp);base64,[a-z0-9+/=]+$/i.test(data||"");
 export function imageData(scene,el){const blob=scene.files?.[el.fileId]?.dataURL;return allowedRaster(blob)?blob:"";}
 
-function drawLetter(ctx,el){
+function drawLetter(ctx,el,stroke){
   const font=el.fontSize||20;
   ctx.font=font+"px "+fontName(el);
   const y=el.y+font*.54,lineSize=font*(el.lineHeight||1.25),align=el.textAlign||"left";
   const lines=textLines(ctx,el.text,el.containerId||!el.autoResize?width(el):null);
   const adjustment=el.verticalAlign==="middle"?(height(el)-lineSize*lines.length)/2:0;
-  ctx.fillStyle=safeColor(el.strokeColor);ctx.textBaseline="middle";ctx.textAlign=align;
+  ctx.fillStyle=stroke;ctx.textBaseline="middle";ctx.textAlign=align;
   const x=el.x+(align==="center"?width(el)/2:align==="right"?width(el):0);
   lines.forEach((text,i)=>ctx.fillText(text,x,y+adjustment+lineSize*i));
 }
@@ -258,9 +268,10 @@ function shapePath(ctx,el){
   else ctx.rect(x,y,w,h);
 }
 
-export function drawBoardElement(ctx,original,scene,asset){
+export function drawBoardElement(ctx,original,scene,asset,themeInk){
   const el=project(original,scene),w=width(el),h=height(el),c=center(el);
-  const stroke=safeColor(el.strokeColor), background=safeColor(el.backgroundColor||"transparent");
+  const background=safeColor(el.backgroundColor||"transparent");
+  const stroke=boardStroke(el,scene,themeInk?()=>themeInk:null);
   ctx.save();
   if(el.angle){ctx.translate(c.x,c.y);ctx.rotate(el.angle);ctx.translate(-c.x,-c.y);}
   ctx.globalAlpha=Math.min(1,Math.max(0,(el.opacity??100)/100));
@@ -270,7 +281,7 @@ export function drawBoardElement(ctx,original,scene,asset){
     const image=asset(imageData(scene,el),scene.files?.[el.fileId]?.path);
     if(image?.complete&&image.naturalWidth)ctx.drawImage(image,el.x,el.y,w,h);
     else{ctx.fillStyle="#edf0ea";ctx.fillRect(el.x,el.y,w,h);ctx.strokeRect(el.x,el.y,w,h);}
-  }else if(el.type==="text"){drawLetter(ctx,el);}
+  }else if(el.type==="text"){drawLetter(ctx,el,stroke);}
   else if(linear(el)){
     const points=pointsFor(el);
     ctx.beginPath();ctx.moveTo(el.x+points[0][0],el.y+points[0][1]);
@@ -296,7 +307,7 @@ export function drawBoardElement(ctx,original,scene,asset){
       ctx.font='14px "Segoe UI","Microsoft YaHei UI",sans-serif';
       ctx.fillStyle=stroke;ctx.fillText(String(el.name||"画框"),el.x+2,el.y-8);
     }
-    if(el.text)drawLetter(ctx,{...el,textAlign:"center",verticalAlign:"middle",autoResize:false});
+    if(el.text)drawLetter(ctx,{...el,textAlign:"center",verticalAlign:"middle",autoResize:false},stroke);
   }
   ctx.restore();
 }
@@ -306,13 +317,15 @@ export function boardPreview(scene){
   if(!box)return "";
   const margin=12;
   const frame={x:box.x-margin,y:box.y-margin,width:box.width+margin*2,height:box.height+margin*2};
-  return "data:image/svg+xml,"+encodeURIComponent(svgBoard(scene,objects,frame));
+  return "data:image/svg+xml,"+encodeURIComponent(svgBoard(scene,objects,frame,{themed:true}));
 }
 
-export function svgBoard(scene,elements,box){
+export function svgBoard(scene,elements,box,{themed=false}={}){
+  const background=themed&&boardBackground(scene);
+  const themeInk=themed&&!background?stroke=>"var(--board-preview-ink,"+stroke+")":null;
   const body=elements.map(original=>{
     const el=project(original,scene),c=center(el),w=width(el),h=height(el);
-    const stroke=safeColor(el.strokeColor),fill=safeColor(el.backgroundColor||"transparent");
+    const stroke=boardStroke(el,scene,themeInk),fill=safeColor(el.backgroundColor||"transparent");
     const style='stroke="'+stroke+'" stroke-width="'+(el.strokeWidth||1)+'" fill="'+fill+'"'+(el.strokeStyle==="dashed"?' stroke-dasharray="9 6"':el.strokeStyle==="dotted"?' stroke-dasharray="2 5"':"");
     const wrapper=svg=>'<g opacity="'+(el.opacity??100)/100+'"'+(el.angle?' transform="rotate('+(el.angle*180/Math.PI)+' '+c.x+' '+c.y+')"':"")+'>'+svg+'</g>';
     const label=(value,x,y,anchor="middle")=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'" fill="'+stroke+'" font-size="'+(el.fontSize||18)+'" font-family="sans-serif">'+
@@ -333,6 +346,8 @@ export function svgBoard(scene,elements,box){
     else shape='<rect x="'+el.x+'" y="'+el.y+'" width="'+w+'" height="'+h+'" rx="'+(el.roundness?8:0)+'" '+style+'/>';
     return wrapper(shape+(el.text?label(el.text,c.x,c.y):""));
   }).join("");
-  return '<svg xmlns="http://www.w3.org/2000/svg" width="'+Math.ceil(box.width)+'" height="'+Math.ceil(box.height)+'" viewBox="'+[box.x,box.y,box.width,box.height].join(" ")+'"><defs><marker id="arrowhead" orient="auto-start-reverse" markerWidth="8" markerHeight="8" refX="6" refY="4"><path d="M0 1 L6 4 L0 7" fill="none" stroke="context-stroke"/></marker></defs>'+body+'</svg>';
+  const theme=themeInk?'<style>@media (prefers-color-scheme: dark){:root{--board-preview-ink:#efeee8}}</style>':"";
+  const paper=background?'<rect x="'+box.x+'" y="'+box.y+'" width="'+box.width+'" height="'+box.height+'" fill="'+background+'"/>':"";
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="'+Math.ceil(box.width)+'" height="'+Math.ceil(box.height)+'" viewBox="'+[box.x,box.y,box.width,box.height].join(" ")+'"><defs><marker id="arrowhead" orient="auto-start-reverse" markerWidth="8" markerHeight="8" refX="6" refY="4"><path d="M0 1 L6 4 L0 7" fill="none" stroke="context-stroke"/></marker></defs>'+theme+paper+body+'</svg>';
 }
 

@@ -1,4 +1,5 @@
 mod database;
+pub mod database_sql;
 pub mod credentials;
 pub mod history_retention;
 mod vault;

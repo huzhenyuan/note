@@ -32,6 +32,7 @@ const glyph = {
   chevron:"M9 6l6 6-6 6",
   down:"M6 9l6 6 6-6",
   close:"M6 6l12 12 M18 6L6 18",
+  copy:"M8 8h12v12H8z M16 4H4v12",
   back:"M14 6l-6 6 6 6",
   check:"M5 12l4 4 10-10",
   pin:"M9 3h6 M10 3v6l-4 4v2h12v-2l-4-4V3 M12 15v6",
@@ -42,6 +43,7 @@ const glyph = {
   list:"M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01",
   split:"M4 5h16v14H4z M12 5v14",
   undo:"M9 5l-5 5 5 5 M4 10h10a5 5 0 0 1 0 10",
+  refresh:"M20 10a8 8 0 1 0 0 5 M20 4v6h-6",
   minus:"M5 12h14"
 };
 

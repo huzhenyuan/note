@@ -279,7 +279,7 @@ mod tests {
         let mut text = String::new();
         zip.by_name_decrypt(&format!("{LIBRARY}{private}"), password.as_bytes()).unwrap().read_to_string(&mut text).unwrap();
         assert_eq!(text, "Current private text");
-        let image_name = format!("{LIBRARY}.quiet-tauri/trash/{trash}/content");
+        let image_name = format!("{LIBRARY}{}/trash/{trash}/content", workspace::PRIVATE);
         let mut image = Vec::new();
         zip.by_name_decrypt(&image_name, password.as_bytes()).unwrap().read_to_end(&mut image).unwrap();
         assert_eq!(image, sqlite_image);

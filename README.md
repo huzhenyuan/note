@@ -1,12 +1,12 @@
 # Note
 
-Windows 桌面原型，界面为简体中文。独立实现使用 Tauri 2、Rust、WebView2 和原生 HTML/CSS/JavaScript。构建无需 Node.js、npm 或原 Quiet 工程。原 Quiet 源码作为交互和存储格式参考。
+Windows 桌面原型，界面为简体中文。独立实现使用 Tauri 2、Rust、WebView2 和原生 HTML/CSS/JavaScript。构建无需 Node.js 或 npm。交互和存储格式参考见 [第三方说明](THIRD_PARTY.md)。
 
 ## 启动
 
 只需复制 [note.exe](./target/release/note.exe) 并双击运行。需要 Windows x64、系统中的 WebView2 Runtime 和已设置的 Windows Hello。GNU 版在 EXE 中内置微软签名的 WebView2 加载器，启动时从临时目录加载，正常退出后清理。
 
-首次登录后选择资料库根目录，可以选现有文件夹或新建空文件夹。Note 会在下次启动时打开上次选择的根目录；若目录已移动或不可访问，会提示重新选择。可从「设置 → 通用 → 资料库根目录」或侧栏顶部更换。
+首次登录后选择资料库根目录，可以选现有文件夹或新建空文件夹。Windows 将上次所选路径记录在 `%LOCALAPPDATA%\Note\library-root.json`。下次启动时 Note 会打开该目录，目录已移动或不可访问时会提示重新选择。可从「设置 → 通用 → 资料库根目录」或侧栏顶部更换。
 
 从源码构建，项目目录为 `D:\workspace\note\note-app`。本机使用 Rust Windows GNU 工具链以及同架构 MinGW-w64 的 gcc、windres。也可按 Tauri 的 Windows 说明配置 Rust MSVC 和 C++ Build Tools。SQLite C 代码随 Cargo 依赖编译。 [Tauri Windows 前置要求](https://v2.tauri.app/zh-cn/start/prerequisites/)
 
@@ -66,7 +66,7 @@ $env:NOTE_STATE_HOME = Join-Path $trial "settings"
 ## Agent 和外部工具
 
 1. 在「设置 → Agent → 配置模型、API URL 和 API Key」填入 `model_name`、`apiurl`、`apikey`，保存并点「测试连接」。支持 OpenAI Chat Completions 兼容基址及完整地址。API Key 用 Windows DPAPI 加密保存，本机测试服务可使用 HTTP 回环地址和空密钥。
-2. 在普通笔记「更多 → 询问 Agent…」输入问题。勾选「附上以下内容」才会发送预览中的选区或正文。回复可复制到笔记。
+2. 点击工具栏的「询问 Agent」打开右侧聊天区。追问会附带最近的对话。勾选「附上笔记内容」会把预览中的选区或正文随当前问题发送。回复可复制到笔记。
 3. 外部 Agent 可通过 `note.exe --cli` 指定资料库并读取 JSON 输出。以下 PowerShell 示例通过管道等待命令完成。
 
 ```powershell
@@ -77,8 +77,8 @@ $env:NOTE_STATE_HOME = Join-Path $trial "settings"
 
 ## 存储与验证
 
-- 正文、画板和数据库是磁盘文件。快照与回收内容位于资料库的 `.quiet-tauri` 下。全文评论、置顶、视图和排序偏好保存在此程序的 WebView2 本机数据中，随资料库路径区分。
-- DocxXML 中未实现的块保留原 XML。画板操作 Excalidraw 场景对象，安装版样例已做场景往返检查。数据库使用 Quiet 定义的 SQLite 元数据和用户表，安装版阅读清单副本已做写入与重开验证。最初的 Tauri SQLite 样例仍可读取。
+- 正文、画板和数据库是磁盘文件。新建资料库的快照与回收内容位于 `.note-tauri` 下。全文评论、置顶、视图和排序偏好保存在此程序的 WebView2 本机数据中，随资料库路径区分。
+- DocxXML 中未实现的块保留原 XML。画板操作 Excalidraw 场景对象，安装版样例已做场景往返检查。数据库沿用参考应用的 SQLite 元数据和用户表，安装版阅读清单副本已做写入与重开验证。最初的 Tauri SQLite 样例仍可读取。
 - 侧栏一次操作一个根目录。选择成功后会记住目录位置。已有资料库请先复制到测试目录再验证。
 - 使用 `cargo test --locked` 运行存储回归测试。覆盖范围、逐项差异与实机记录见 [REA 验收矩阵](./REA%20验收矩阵.md)。
 

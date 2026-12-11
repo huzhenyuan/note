@@ -28,7 +28,7 @@ function encryptionLabel(entry) {
   return entry.encrypted?(entry.locked?"已加密，已锁定":"已加密，已临时解锁"):"";
 }
 
-function resourceIcon(entry, size=16) {
+export function resourceIcon(entry, size=16) {
   const label=encryptionLabel(entry);
   return '<span class="resource-icon" data-kind="'+esc(entry.kind)+'">'+icon(entry.kind,size)+
     (label?'<span class="resource-lock" data-state="'+(entry.locked?"locked":"unlocked")+'" role="img" aria-label="'+label+'" title="'+label+'">'+icon(entry.locked?"lock":"unlock",11)+'</span>':"")+'</span>';
@@ -42,7 +42,7 @@ function treeLine(s, entry, depth, pin=false) {
     (folder?button("toggle-folder",icon(expanded?"down":"chevron",13),{value:entry.path,cls:"tree-toggle",title:(expanded?"收起 ":"展开 ")+entry.name,expanded}):'<span class="tree-spacer"></span>')+
     button("open",resourceIcon(entry)+'<span>'+esc(entry.name)+'</span>',{value:entry.path,cls:"tree-open",title:entry.name+(encryption?"（"+encryption+"）":"")})+
     '<div class="row-actions">'+(folder?iconButton("new","plus","新建",entry.path):"")+iconButton("context","more","更多 "+entry.name,entry.path)+'</div></div>'+
-    (folder&&expanded&&!pin?children(s,entry.path).map(row=>treeLine(s,row,depth+1)).join(""):"");
+    (folder&&expanded&&!pin?'<div class="tree-branch">'+children(s,entry.path).map(row=>treeLine(s,row,depth+1)).join("")+'</div>':"");
 }
 
 export function sidebar(s) {
@@ -68,19 +68,26 @@ export function chrome(s, entry, label) {
     (entry.path===SETTINGS?'<strong>设置</strong>':button("open",esc(s.name),{value:""})+breadcrumbs)+'</div><div class="top-actions">'+
     (entry.path!==SETTINGS?iconButton("new","plus","新建",entry.kind==="folder"?entry.path:parent(entry.path)):"")+
     (entry.kind==="folder"?iconButton("views","grid","显示"):"")+iconButton("search","search","搜索文档 (Ctrl+J)")+
+    (["doc","md"].includes(entry.kind)&&s.prefs.outline!=="hidden"?outlineToggle():"")+
     (["doc","md"].includes(entry.kind)?iconButton("comments","comment","全文评论"):"")+
+    (!s.vault&&!entry.encrypted?agentToggle():"")+
     (entry.path!==SETTINGS?iconButton("context","more","更多",entry.path):"")+'</div></header>';
 }
 
+const robotIcon='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"><path d="M12 7V4m-1 16v1m3-1v1" stroke="#9f80ed" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="3.5" r="1.7" fill="#ffc665"/><rect x="4" y="7" width="16" height="13" rx="5" fill="#a78cf1"/><path d="M4 12H2m18 0h2" stroke="#a78cf1" stroke-width="2" stroke-linecap="round"/><rect x="7" y="10" width="10" height="7" rx="3" fill="#26345f"/><circle cx="10" cy="13.5" r="1.15" fill="#7df0d7"/><circle cx="14" cy="13.5" r="1.15" fill="#7df0d7"/></svg>';
+export const agentToggle=()=>button("agent-toggle",robotIcon,{cls:"icon",title:"询问 Agent",expanded:false});
+export const outlineToggle=()=>button("outline-toggle",icon("list"),{cls:"icon",title:"文档目录",expanded:false});
+
 function preview(s, entry) {
+  const drawing=entry.board_preview?'<img class="card-board-preview" data-board-preview="'+esc(entry.path)+'" alt="画板预览" draggable="false" hidden>':"";
   if(entry.kind==="folder") {
     const items=children(s,entry.path).slice(0,3);
     return '<div class="mini-stack">'+(items.length?items.map(item=>'<span>'+resourceIcon(item,11)+'<span>'+esc(item.name)+'</span></span>').join(""):'<span>空文件夹</span>')+'</div>';
   }
-  if(entry.kind==="board") return '<div class="mini-board" aria-hidden="true"><span>图形</span>→<span>连接</span>→<span>文字</span></div>';
+  if(entry.kind==="board") return '<div class="mini-board">'+resourceIcon(entry,26)+drawing+'</div>';
   if(entry.kind==="db") return '<table class="mini-table" aria-hidden="true"><thead><tr><th>标题</th><th>状态</th><th>评分</th></tr></thead><tbody><tr><td>文本</td><td>单选</td><td>文本</td></tr><tr><td>&nbsp;</td><td></td><td></td></tr></tbody></table>';
   if(entry.kind==="image") return resourceIcon(entry,32);
-  return '<div class="mini-page"><strong>'+esc(entry.name)+'</strong>'+esc(entry.excerpt)+'</div>';
+  return '<div class="mini-page"><strong>'+esc(entry.name)+'</strong><div class="card-excerpt">'+esc(entry.excerpt)+'</div>'+drawing+'</div>';
 }
 
 export function folderHtml(s, entry) {

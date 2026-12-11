@@ -3,7 +3,6 @@ import {button,iconButton,esc,date,names,AUTH_NAME,AUTH_SYSTEM,IS_MAC} from "./c
 export const settingsSections=["通用","外观","编辑","Agent","快捷键","同步","网络和隐私","回收站","关于"];
 export const editableShortcuts=[
   ["n","快捷新建","Ctrl+N"],["o","打开 Markdown 文件","Ctrl+O"],["t","新建标签页","Ctrl+T"],["w","关闭标签页","Ctrl+W"],
-  ["shift:n","快速笔记","Ctrl+Shift+N"],
   ["shift:t","重新打开已关闭标签页","Ctrl+Shift+T"],["j","搜索文档","Ctrl+J"],["f","查找","Ctrl+F"],
   ["shift:h","替换","Ctrl+Shift+H"],["s","保存","Ctrl+S"],["p","打印","Ctrl+P"],["shift:b","在侧栏中显示","Ctrl+Shift+B"]
 ];
@@ -44,7 +43,7 @@ export function settingsContent(s){
     ]),
     "外观":group("",[
       pref("外观","",pills("theme","外观",[["system","跟随系统"],["light","浅色"],["dark","深色"]],p.theme)),
-      pref("动画","丰富模式会为展开和选中状态添加过渡。",pills("animation","动画",[["reduced","克制"],["full","丰富"]],p.animation))
+      pref("动画","丰富模式为目录展开和选中文档添加过渡；克制模式即时切换。",pills("animation","动画",[["reduced","克制"],["full","丰富"]],p.animation))
     ])+group("界面",[
       pref("界面字体","侧栏、菜单和设置页使用该字体。",options("interfaceFont","界面字体",[["system","跟随系统字体"],["yahei","微软雅黑"],["sans","Segoe UI"]],p.interfaceFont)),
       pref("界面字号","",pills("interfaceSize","界面字号",[["small","小"],["normal","标准"],["large","大"]],p.interfaceSize))
@@ -55,7 +54,7 @@ export function settingsContent(s){
         (p.documentSize==="custom"?'<input class="field" type="number" min="10" max="36" data-pref="customDocumentSize" aria-label="自定义正文字号" value="'+esc(p.customDocumentSize)+'">':"")),
       pref("标题","选择文档顶部标题的显示大小。",pills("titleSize","标题",[["normal","标准"],["small","小"],["hidden","隐藏"]],p.titleSize)),
       pref("文档信息","在标题下方显示创建时间和最近修改时间。",toggle("docInfo","文档信息",p.docInfo)),
-      pref("文档大纲","显示标题目录，可以点击标题跳转。",pills("outline","文档大纲",[["left","左侧"],["right","右侧"],["hidden","关闭"]],p.outline)),
+      pref("文档目录","从工具栏打开目录，选择标题跳转。",pills("outline","文档目录",[["floating","浮层"],["hidden","关闭"]],p.outline)),
       pref("文档主题","应用于笔记正文。",options("docTheme","文档主题",[
         ["feishu","飞书"],["craft","Craft"],["notion","Notion"],["obsidian","Obsidian"]
       ],p.docTheme)),
@@ -68,10 +67,6 @@ export function settingsContent(s){
       pref("全局保留天数和最近版本数","打开资料库时清理同时超出两项保留范围的版本。",button("history-policy","更改保留规则…",{cls:"secondary"}))
     ])+group("新建",[
       pref("快捷新建默认类型","按 Ctrl+N 新建时使用该类型。",options("newType","快捷新建默认类型",[["remember","记住上次"],...["doc","md","db","board"].map(key=>[key,names[key]])],p.newType))
-    ])+group("快速笔记",[
-      pref("子文件夹","使用 / 分层，可填 YYYY、MM、DD。",textPref("quickFolder","快速笔记子文件夹",p.quickFolder,"YYYY/MM")),
-      pref("名称格式","支持 YYYY、MM、DD、HH、mm、ss。方括号内保留原文字。",textPref("quickName","快速笔记名称格式",p.quickName,"YYYYMMDD")),
-      pref("快速笔记","在当前资料库打开一条新笔记。",button("quick-note","新建快速笔记",{cls:"secondary"}))
     ])+group("评论",[
       pref("评论署名","应用于新评论和回复。",textPref("commentAuthor","评论署名",p.commentAuthor,"本机"))
     ])+group("拼写和语法",[
@@ -80,7 +75,7 @@ export function settingsContent(s){
     "Agent":group("模型服务",[
       pref("API 配置","使用兼容 OpenAI Chat Completions 的服务。",button("agent-config","配置模型、API URL 和 API Key",{cls:"secondary"})),
       pref("测试连接","仅发送固定测试文本。",s.vault?"":button("agent-test","测试连接",{cls:"secondary"})),
-      pref("笔记助手","可输入问题，并选择是否附上正文。",s.vault?"":button("agent-chat","打开助手",{cls:"secondary"}))
+      pref("笔记助手","在右侧继续对话，可选择附上笔记内容。",s.vault?"":button("agent-chat","打开助手",{cls:"secondary"}))
     ])+group("CLI",[
       pref("让外部 Agent 读取笔记","用 note --cli 列出文件、读正文和搜索。",button("copy-cli","复制命令示例",{cls:"secondary"}))
     ]),
