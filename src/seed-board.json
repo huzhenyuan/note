@@ -1,0 +1,76 @@
+{
+  "type": "excalidraw",
+  "version": 2,
+  "source": "quiet-tauri",
+  "elements": [
+    {
+      "id": "a",
+      "type": "rectangle",
+      "x": 80,
+      "y": 125,
+      "width": 165,
+      "height": 90,
+      "strokeColor": "#556951",
+      "backgroundColor": "#ecf0e4",
+      "text": "订火车票"
+    },
+    {
+      "id": "link1",
+      "type": "arrow",
+      "x": 245,
+      "y": 170,
+      "width": 75,
+      "height": 0,
+      "strokeColor": "#98a094",
+      "backgroundColor": "transparent",
+      "startBinding": {
+        "elementId": "a"
+      },
+      "endBinding": {
+        "elementId": "b"
+      }
+    },
+    {
+      "id": "b",
+      "type": "rectangle",
+      "x": 320,
+      "y": 125,
+      "width": 165,
+      "height": 90,
+      "strokeColor": "#6c7060",
+      "backgroundColor": "#f4f0e2",
+      "text": "收拾行李"
+    },
+    {
+      "id": "link2",
+      "type": "arrow",
+      "x": 485,
+      "y": 170,
+      "width": 75,
+      "height": 0,
+      "strokeColor": "#98a094",
+      "backgroundColor": "transparent",
+      "startBinding": {
+        "elementId": "b"
+      },
+      "endBinding": {
+        "elementId": "c"
+      }
+    },
+    {
+      "id": "c",
+      "type": "diamond",
+      "x": 560,
+      "y": 113,
+      "width": 175,
+      "height": 112,
+      "strokeColor": "#596979",
+      "backgroundColor": "#edf0f4",
+      "text": "徒步去湖边"
+    }
+  ],
+  "appState": {
+    "viewBackgroundColor": "#ffffff"
+  },
+  "files": {}
+}

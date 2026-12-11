@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7d916c"/>
+      <stop offset="0.55" stop-color="#5f7452"/>
+      <stop offset="1" stop-color="#3d5035"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eef2e6"/>
+    </linearGradient>
+    <linearGradient id="lock" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#627759"/>
+      <stop offset="1" stop-color="#405438"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- macOS 图标：图形主体缩到画布中心 80%，四周留透明边距（符合 HIG 规范） -->
+  <g transform="translate(102.4 102.4) scale(0.8)">
+    <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+    <rect width="1024" height="560" rx="224" fill="url(#sheen)"/>
+
+    <rect x="282" y="230" width="472" height="588" rx="26" fill="#1c2a17" opacity="0.22"/>
+    <rect x="272" y="216" width="472" height="588" rx="26" fill="url(#paper)"/>
+
+    <path d="M 662 216 L 744 216 L 744 298 Z" fill="#dbe3ce"/>
+    <path d="M 662 216 L 744 298" fill="none" stroke="#c3cfb4" stroke-width="4"/>
+
+    <rect x="322" y="310" width="286" height="18" rx="9" fill="#cbd6bd"/>
+    <rect x="322" y="354" width="382" height="18" rx="9" fill="#cbd6bd"/>
+    <rect x="322" y="398" width="226" height="18" rx="9" fill="#cbd6bd"/>
+
+    <path d="M 458 570 L 458 528 A 50 50 0 0 1 558 528 L 558 570" fill="none" stroke="#526449" stroke-width="30" stroke-linecap="round"/>
+    <rect x="424" y="562" width="168" height="138" rx="26" fill="url(#lock)"/>
+    <circle cx="508" cy="620" r="15" fill="#f2f5eb"/>
+    <rect x="501" y="626" width="14" height="34" rx="7" fill="#f2f5eb"/>
+  </g>
+</svg>

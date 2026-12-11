@@ -1,0 +1,58 @@
+[package]
+name = "note"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+[[bin]]
+name = "note"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+rusqlite = { version = "0.37", features = ["bundled", "backup", "serialize"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls"] }
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+chacha20poly1305 = "0.10.1"
+getrandom = "0.4"
+base64 = "0.22"
+zeroize = "1"
+fs2 = "0.4"
+sha2 = "0.11"
+zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2.17"
+objc2 = "0.6.5"
+objc2-local-authentication = "0.3.2"
+objc2-foundation = "0.3.2"
+block2 = { version = "0.6", features = ["alloc"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
+windows-future = "0.3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_StationsAndDesktops", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+
+[profile.dev]
+debug = 0
+
+# 仅用于 release：优先控制体积，同时保留 thin LTO 以获得可接受的编译速度。
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = "symbols"
+debug = 0
+incremental = false
+overflow-checks = false
