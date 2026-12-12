@@ -11,6 +11,12 @@ export const parent = path => path.includes("/") ? path.slice(0, path.lastIndexO
 export const leaf = path => path.split("/").at(-1);
 export const stem = path => leaf(path).replace(/\.(md|xml|excalidraw|sqlite)$/i,"");
 export const date = timestamp => timestamp ? new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"numeric",day:"numeric"}).format(timestamp) : "—";
+export const bytes = value => {
+  let number = Number(value) || 0, unit = 0;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  while (number >= 1024 && unit < units.length - 1) { number /= 1024; unit += 1; }
+  return (unit ? number.toFixed(number < 10 ? 1 : 0) : String(Math.round(number))) + " " + units[unit];
+};
 export const uid = () => crypto.randomUUID();
 
 const glyph = {
@@ -44,7 +50,8 @@ const glyph = {
   split:"M4 5h16v14H4z M12 5v14",
   undo:"M9 5l-5 5 5 5 M4 10h10a5 5 0 0 1 0 10",
   refresh:"M20 10a8 8 0 1 0 0 5 M20 4v6h-6",
-  minus:"M5 12h14"
+  minus:"M5 12h14",
+  code:"M9 8l-4 4 4 4 M15 8l4 4-4 4"
 };
 
 export function icon(name, size = 18) {

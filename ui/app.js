@@ -1,4 +1,4 @@
-import { $, $$, esc, button, iconButton, menuRow, divider, names, icon, parent, stem, date, uid, AUTH_NAME, AUTH_HINT, IS_MAC } from "./common.js";
+import { $, $$, esc, button, iconButton, menuRow, divider, names, icon, parent, stem, date, uid, bytes, AUTH_NAME, AUTH_HINT, IS_MAC } from "./common.js";
 import { sidebar, chrome, folderHtml, SETTINGS, children, resourceIcon, agentToggle, outlineToggle } from "./views.js";
 import {settingsSidebar,settingsContent,editableShortcuts,showShortcut} from "./settings.js";
 import { editorHtml, richPreview, readEditor, renameXml, addProperty, slashContext, slashRows, applyFormat, markdownShortcut, findHtml, findMatches, highlightMatch, replaceMatches, embeddedBoardAt, updateEmbeddedBoard, firstEmbeddedBoard, validNoteXml } from "./editor.js";
@@ -21,7 +21,7 @@ const invoke=(command,params={})=>standalone&&externalOps.has(command)?
   native.core.invoke("standalone_request",{command,parameters:params}):native.core.invoke(command,params);
 const agentPanel=createAgentPanel(invoke,toast,{prepare:prepareAgentEdit,apply:applyAgentEdit});
 const imagePreview=createImagePreview();
-const sqlConsole=createSqlConsole(runDatabaseSql);
+const sqlConsole=createSqlConsole(runDatabaseSql,exportFile);
 const tab=path=>({path, trail:[path], index:0, split:null, pinned:false});
 const editorChords=new Set(["a","b","c","i","u","v","x","y","z","shift:z"]);
 const defaultPrefs=()=>({view:"grid",sort:"manual",descending:false,folderFirst:true,order:{},visited:{},pinned:[],comments:{},
@@ -32,7 +32,7 @@ const defaultPrefs=()=>({view:"grid",sort:"manual",descending:false,folderFirst:
 const state={root:"",name:"Note",entries:[],trash:[],path:"",side:true,expanded:new Set(["","文档"]),tabs:[tab("")],active:0,closed:[],
   settings:"通用",prefs:defaultPrefs(),batch:new Set(),batching:false,scroll:new Map(),drafts:new Map(),find:false,findIndex:0,history:null,focus:false,
   dialog:null,menu:null,drag:null,embeddedTables:new Map(),findMode:"find",findRegex:false,findBookmark:null,printing:false,vault:false,locked:false,
-  signedIn:false,rootError:""};
+  signedIn:false,rootError:"",usage:null,entryUsage:null};
 const labels={grid:"宫格",list:"列表",masonry:"图片瀑布流",manual:"手动排序",recent:"最近访问时间",modified:"最近修改时间",
   created:"创建时间",title:"标题",type:"类型"};
 const entryFor=path=>path===""?{path,name:state.name,kind:"folder"}:path===SETTINGS?{path,name:"设置",kind:"settings"}:state.entries.find(entry=>entry.path===path)||state.embeddedTables.get(path);
@@ -102,8 +102,67 @@ function applyListing(listing, reset=false) {
     if(["left","right"].includes(defaults.outline))defaults.outline="floating";
     state.prefs=defaults;
     state.embeddedTables.clear();
-    Object.assign(state,{path:"",active:0,tabs:[tab("")],closed:[],expanded:new Set(["","文档"]),drafts:new Map(),scroll:new Map(),batch:new Set(),batching:false,history:null,find:false});
+    Object.assign(state,{path:"",active:0,tabs:[tab("")],closed:[],expanded:new Set(["","文档"]),drafts:new Map(),scroll:new Map(),batch:new Set(),batching:false,history:null,find:false,entryUsage:null});
   }
+  loadUsage(400);
+}
+
+let usageTimer=0, usagePending=false, entryUsageTimer=0, entryUsagePending=false;
+function paintUsage(){
+  const node=$("#usage");
+  if(!node) return;
+  const entry=currentEntry();
+  if(entry&&entry.kind!=="folder"&&entry.kind!=="settings"){
+    const own=state.entryUsage?.path===entry.path?state.entryUsage:null;
+    node.hidden=!own;
+    if(!own) return;
+    node.textContent="本文档 "+bytes(own.total)+" · 历史 "+(own.encrypted?"含在文件内":bytes(own.history));
+    node.title="本文档占用 "+bytes(own.total)+(own.encrypted?
+      "，版本历史与正文一起保存在加密文件中，未单独计入。":
+      "，其中版本历史 "+bytes(own.history)+(own.versions?"（"+own.versions+" 个版本）":"")+"。");
+    return;
+  }
+  const usage=state.usage;
+  node.hidden=!usage;
+  if(!usage) return;
+  const encrypted=state.entries.some(entry=>entry.encrypted);
+  node.textContent="资料库 "+bytes(usage.total)+" · 历史 "+bytes(usage.history);
+  node.title="资料库共占用 "+bytes(usage.total)+"，其中版本历史 "+bytes(usage.history)+
+    (usage.versions?"（"+usage.versions+" 个版本）":"")+
+    (encrypted?"。加密文件的版本历史保存在文件内，未单独计入。":"。");
+}
+async function loadUsage(delay=0){
+  clearTimeout(usageTimer);
+  if(delay){usageTimer=setTimeout(()=>loadUsage(),delay);return;}
+  if(standalone||!state.signedIn||state.locked||!state.root||usagePending) return;
+  const epoch=workspaceEpoch, previous=JSON.stringify(state.usage);
+  usagePending=true;
+  try{ state.usage=await invoke("library_usage"); }catch{ state.usage=null; }
+  usagePending=false;
+  if(epoch!==workspaceEpoch)return;
+  if(state.path===SETTINGS&&!state.dialog&&JSON.stringify(state.usage)!==previous)render({restoreScroll:false});
+  else paintUsage();
+}
+async function loadEntryUsage(delay=0){
+  clearTimeout(entryUsageTimer);
+  if(delay){entryUsageTimer=setTimeout(()=>loadEntryUsage(),delay);return;}
+  if(standalone||!state.signedIn||state.locked||!state.root||entryUsagePending) return;
+  const entry=currentEntry();
+  if(!entry||entry.kind==="folder"||entry.kind==="settings"){state.entryUsage=null;paintUsage();return;}
+  const epoch=workspaceEpoch, path=entry.path;
+  entryUsagePending=true;
+  try{
+    const usage=await invoke("entry_usage",{path});
+    if(epoch===workspaceEpoch&&state.path===path)state.entryUsage={...usage,path};
+  }catch{
+    if(epoch===workspaceEpoch&&state.path===path)state.entryUsage=null;
+  }finally{
+    entryUsagePending=false;
+  }
+  if(epoch!==workspaceEpoch)return;
+  paintUsage();
+  const latest=currentEntry();
+  if(latest&&latest.kind!=="folder"&&latest.kind!=="settings"&&latest.path!==path)loadEntryUsage();
 }
 
 async function refresh() {
@@ -157,7 +216,7 @@ function surface(entry,draft) {
   if(entry.kind==="image") return '<div class="image-view"><img data-image="'+esc(entry.path)+'" alt="'+esc(entry.name)+'"></div>';
   if(!draft) return '<div class="collection muted">正在打开文件…</div>';
   if(draft.openError) return '<div class="collection"><p class="empty">'+esc(draft.openError)+'</p>'+
-    (entry.kind==="db"&&!state.vault?button("database-schema","表结构",{cls:"secondary"})+" "+button("database-sql","打开 SQL 控制台",{cls:"secondary"}):"")+'</div>';
+    (entry.kind==="db"&&!state.vault?button("database-schema","表结构",{cls:"secondary"})+" "+button("database-sql","SQL 查询",{cls:"secondary"}):"")+'</div>';
   if(draft.preview&&["db","board"].includes(entry.kind))return resourcePreview(entry,draft.preview)+historyPanel();
   if(entry.kind==="board"||draft.embeddedBoard) return '<div id="board-editor" class="board-editor"></div>'+historyPanel();
   if(entry.kind==="db") return (draft.dbOwner?'<div class="reference db-back">'+button("open",icon("back",16)+" 返回正文",{value:draft.dbOwner,cls:"text-button"})+'</div>':"")+
@@ -232,6 +291,7 @@ function render({focus, query, replacement, restoreScroll=true, keepTree=false, 
     const nextTree=$(".tree:not(.settings-tree)",app);
     if(nextTree&&treeScroll!==undefined)nextTree.scrollTop=treeScroll;
   }
+  paintUsage();
   agentPanel.mount(app,!protectedView(),entry.path,protectedView()?"":agentContext(),canAgentEdit());
   if(reveal!==undefined)treeRow(reveal)?.scrollIntoView({block:"nearest",inline:"nearest"});
   const pane=$("#main-pane");
@@ -602,6 +662,7 @@ async function flush(draft=current()) {
   const success=await pending;
   draft.pending=null;
   syncSaveMark();
+  if(success){loadUsage(2500);loadEntryUsage(800);}
   return success;
 }
 
@@ -723,6 +784,7 @@ async function navigate(path,{background=false,record=true,focus,sidebarFolder=f
       if(markdown)markdown.focusStart();
       else if(currentEntry()?.kind==="board")$("#board-editor canvas")?.focus({preventScroll:true});
     }
+    loadEntryUsage();
   } finally {navigating=false;}
 }
 
@@ -1409,12 +1471,22 @@ async function handle(action,value,control,event) {
     case "history-policy": {
       const policy=await invoke("history_policy");
       const numberField=(key,label)=>'<label>'+esc(label)+'<input class="field" name="'+key+'" type="number" min="0" max="4294967295" step="1" required value="'+esc(policy[key])+'"></label>';
-      form("版本历史保留规则",'<p>此规则适用于每份文档、画板和数据库。保留指定天数内的所有版本，以及指定条数的最近版本。填 0 可关闭对应的保留规则。保存后立即删除超出两项范围的历史。</p>'+
-        numberField("days","保留天数")+numberField("latest","始终保留最近的版本数"),async data=>{
+      const own=state.entryUsage?.path===state.path?state.entryUsage:null;
+      const current=own?'本文档占用 '+bytes(own.total)+(own.encrypted?'，版本历史含在加密文件内':('，其中版本历史 '+bytes(own.history)+(own.versions?'（'+own.versions+' 个版本）':''))):
+        state.usage?'资料库占用 '+bytes(state.usage.total)+'，其中版本历史 '+bytes(state.usage.history)+
+        (state.usage.versions?'（'+state.usage.versions+' 个版本）':''):"";
+      const usage=current?'<p>'+esc(current)+'。</p>':"";
+      form("版本历史保留规则",'<p>此规则适用于每份文档、画板和数据库。同时按天数和条数保留：超过任意一项的版本会被删除。填 0 可关闭对应限制。</p>'+
+        usage+'<p>保存后立即清理超出范围的历史。</p>'+
+        numberField("days","保留天数")+numberField("latest","保留最近的版本数"),async data=>{
         if(!await ready())throw Error("请先处理未保存的修改。");
-        const report=await invoke("set_history_policy",{policy:{days:Number(data.get("days")),latest:Number(data.get("latest"))}});
+        const days=Number(data.get("days")),latest=Number(data.get("latest"));
+        if(!days&&!latest)throw Error("保留天数和版本数不能同时为 0。");
+        const report=await invoke("set_history_policy",{policy:{days,latest}});
         state.drafts.clear();
         state.history=null;
+        loadUsage();
+        loadEntryUsage();
         toast("保留规则已保存 · 清理 "+report.removed+" 个版本"+(report.deferred?" · "+report.deferred+" 个加密项目待解锁":"")+(report.failures?" · "+report.failures+" 处暂未清理":""));
       },{confirm:"保存并清理",transaction:true});
       break;
@@ -1591,7 +1663,7 @@ async function handle(action,value,control,event) {
       break;
     }
     case "side":state.side=!state.side;render();break;
-    case "settings":await navigate(SETTINGS);break;
+    case "settings":await navigate(SETTINGS);loadUsage();break;
     case "settings-section":state.settings=value;render();break;
     case "toggle-folder":
       changeTreeBranch(value,!state.expanded.has(value));break;
@@ -1809,11 +1881,7 @@ async function openEmbeddedDatabase(owner,attrs){
   draft.dbOwner=owner;
   if(draft.model&&attrs.table){
     const sheet=draft.model.sheets.find(sheet=>sheet.name===attrs.table);
-    if(sheet){
-      draft.db.sheet=sheet.id;
-      const view=sheet.views.find(view=>view.name===attrs.view);
-      if(view)(draft.db.views??={})[sheet.id]=view.id;
-    }
+    if(sheet)draft.db.sheet=sheet.id;
   }
   render();
 }

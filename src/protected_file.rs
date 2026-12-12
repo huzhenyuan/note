@@ -487,10 +487,12 @@ mod tests {
         let master = crate::file_protection::provision_hello(&home).unwrap();
         let path = sandbox.path().join("test.md");
         fs::write(&path, "原文").unwrap();
+        let now = workspace::clock() as u64;
+        let day = 86_400_000;
         let old = Content {
             text: "现有加密正文".into(),
-            history: (1..=13).map(|date| Version {
-                id: format!("{date}-version"), date, text: format!("旧版本 {date}"),
+            history: (1..=13).map(|days| Version {
+                id: format!("{}-version", now - days * day), date: now - days * day, text: format!("旧版本 {days}"),
             }).collect(),
         };
         enable_global(&path, "原文".as_bytes(), &old, &master).unwrap();
@@ -498,12 +500,12 @@ mod tests {
         let unrelated = crate::file_protection::provision_hello(&sandbox.path().join("other")).unwrap();
         assert_eq!(prune_global(&path, Some(&unrelated), HistoryRetention::default(), workspace::clock() as u64).unwrap(), None);
         assert_eq!(fs::read(&path).unwrap(), first);
-        assert_eq!(prune_global(&path, Some(&master), HistoryRetention::default(), workspace::clock() as u64).unwrap(), Some(3));
+        assert_eq!(prune_global(&path, Some(&master), HistoryRetention::default(), now).unwrap(), Some(3));
         let encrypted = fs::read(&path).unwrap();
         let content = unlock_global(&path, &master).unwrap().load(&encrypted).unwrap();
         assert_eq!(content.text, "现有加密正文");
         assert_eq!(content.history.len(), 10);
-        assert_eq!(content.history[0].date, 4);
+        assert_eq!(content.history[0].date, now - 10 * day);
         assert!(protected(&path));
     }
 

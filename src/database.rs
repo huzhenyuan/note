@@ -33,7 +33,8 @@ pub struct Sheet {
     pub name: String,
     pub fields: Vec<Field>,
     pub records: Vec<Record>,
-    pub views: Vec<View>,
+    #[serde(default)]
+    pub config: Value,
     #[serde(default)]
     pub next_auto: u64,
 }
@@ -48,16 +49,6 @@ pub struct Field {
     pub options: Value,
     #[serde(default)]
     pub description: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct View {
-    pub id: u64,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub config: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,6 +94,30 @@ fn exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
         [name],
         |row| row.get(0),
     )
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |row| row.get(0),
+    )
+}
+
+fn ensure_config_column(conn: &Connection) -> rusqlite::Result<()> {
+    if column_exists(conn, "_tables", "config")? {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE _tables ADD COLUMN config TEXT")
+}
+
+fn legacy_view_config(conn: &Connection, table_id: u64) -> rusqlite::Result<Option<Value>> {
+    if !exists(conn, "_views")? {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT config FROM _views WHERE table_id=?1 ORDER BY position,id LIMIT 1")?;
+    let mut rows = stmt.query([table_id])?;
+    Ok(rows.next()?.map(|row| from_json(row.get::<_, Option<String>>(0).ok().flatten())))
 }
 
 pub(crate) fn metadata_table(
@@ -159,8 +174,16 @@ fn read_book(conn: &Connection) -> Result<Option<Book>> {
     if !exists(conn, "_tables").map_err(error)? {
         return Ok(None);
     }
+    let legacy = exists(conn, "_views").map_err(error)?;
+    let stored = if column_exists(conn, "_tables", "config").map_err(error)? {
+        "coalesce(config,'{}')"
+    } else {
+        "'{}'"
+    };
     let mut stmt = conn
-        .prepare("SELECT id, name, coalesce(next_auto,0) FROM _tables ORDER BY position,id")
+        .prepare(&format!(
+            "SELECT id, name, coalesce(next_auto,0), {stored} FROM _tables ORDER BY position,id"
+        ))
         .map_err(error)?;
     let sheets = stmt
         .query_map([], |row| {
@@ -168,9 +191,9 @@ fn read_book(conn: &Connection) -> Result<Option<Book>> {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 next_auto: row.get(2)?,
+                config: from_json(row.get(3)?),
                 records: Vec::new(),
                 fields: Vec::new(),
-                views: Vec::new(),
             })
         })
         .map_err(error)?;
@@ -179,6 +202,13 @@ fn read_book(conn: &Connection) -> Result<Option<Book>> {
         let mut sheet = sheet.map_err(error)?;
         if !exists(conn, &sheet.name).map_err(error)? {
             continue;
+        }
+        if legacy && sheet.config.as_object().is_none_or(|map| map.is_empty()) {
+            if let Some(config) = legacy_view_config(conn, sheet.id).map_err(error)? {
+                if config.as_object().is_some_and(|map| !map.is_empty()) {
+                    sheet.config = config;
+                }
+            }
         }
         let columns = columns(conn, &sheet.name).map_err(error)?;
         let mut fields=conn.prepare("SELECT id,name,type,options,description FROM _fields WHERE table_id=?1 ORDER BY position,id").map_err(error)?;
@@ -190,23 +220,6 @@ fn read_book(conn: &Connection) -> Result<Option<Book>> {
                     kind: row.get(2)?,
                     options: from_json(row.get(3)?),
                     description: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                })
-            })
-            .map_err(error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(error)?;
-        let mut views = conn
-            .prepare(
-                "SELECT id,name,type,config FROM _views WHERE table_id=?1 ORDER BY position,id",
-            )
-            .map_err(error)?;
-        sheet.views = views
-            .query_map([sheet.id], |r| {
-                Ok(View {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    kind: r.get(2)?,
-                    config: from_json(r.get(3)?),
                 })
             })
             .map_err(error)?
@@ -332,8 +345,7 @@ fn validate(book: &Book) -> Result<()> {
             .map(|field| field.name.to_lowercase())
             .collect::<HashSet<_>>();
         let ids = std::iter::once(sheet.id)
-            .chain(sheet.fields.iter().map(|field| field.id))
-            .chain(sheet.views.iter().map(|view| view.id));
+            .chain(sheet.fields.iter().map(|field| field.id));
         if !valid_identifier(&sheet.name, false)
             || sheet.fields.is_empty()
             || fields.len() != sheet.fields.len()
@@ -381,14 +393,14 @@ pub(crate) fn write_connection(conn: &mut Connection, book: &Book, check: impl F
     let previous = read_book(&tx)?;
     rename_metadata_table(&tx, "_note_tauri_tables", "_*_tauri_tables").map_err(error)?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _tables (id INTEGER PRIMARY KEY,name TEXT,position INTEGER,next_auto INTEGER);
+        "CREATE TABLE IF NOT EXISTS _tables (id INTEGER PRIMARY KEY,name TEXT,position INTEGER,next_auto INTEGER,config TEXT);
          CREATE TABLE IF NOT EXISTS _fields (id INTEGER PRIMARY KEY,table_id INTEGER,table_name TEXT,name TEXT,position INTEGER,type TEXT,options TEXT,description TEXT);
-         CREATE TABLE IF NOT EXISTS _views (id INTEGER PRIMARY KEY,table_id INTEGER,table_name TEXT,name TEXT,position INTEGER,type TEXT,config TEXT);
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY,value TEXT);
          CREATE TABLE IF NOT EXISTS _note_tauri_tables (id INTEGER PRIMARY KEY);
          INSERT OR IGNORE INTO _meta VALUES ('format','2');
          INSERT OR IGNORE INTO _meta VALUES ('app','Note');"
     ).map_err(error)?;
+    ensure_config_column(&tx).map_err(error)?;
     if let Some(previous) = previous.as_ref() {
         for removed in previous
             .sheets
@@ -408,8 +420,6 @@ pub(crate) fn write_connection(conn: &mut Connection, book: &Book, check: impl F
                 .map_err(error)?;
             tx.execute("DELETE FROM _fields WHERE table_id=?1", [removed.id])
                 .map_err(error)?;
-            tx.execute("DELETE FROM _views WHERE table_id=?1", [removed.id])
-                .map_err(error)?;
         }
     }
     for (position, sheet) in book.sheets.iter().enumerate() {
@@ -421,6 +431,7 @@ pub(crate) fn write_connection(conn: &mut Connection, book: &Book, check: impl F
         }
         apply_sheet(&tx, sheet, old, position).map_err(error)?;
     }
+    tx.execute_batch("DROP TABLE IF EXISTS _views").map_err(error)?;
     tx.commit().map_err(error)
 }
 
@@ -549,10 +560,9 @@ fn apply_sheet(
             params_from_iter(values),
         )?;
     }
-    conn.execute("INSERT INTO _tables VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,position=excluded.position,next_auto=excluded.next_auto",
-        params![sheet.id,sheet.name,position,sheet.next_auto])?;
+    conn.execute("INSERT INTO _tables (id,name,position,next_auto,config) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET name=excluded.name,position=excluded.position,next_auto=excluded.next_auto,config=excluded.config",
+        params![sheet.id,sheet.name,position,sheet.next_auto,sheet.config.to_string()])?;
     conn.execute("DELETE FROM _fields WHERE table_id=?1", [sheet.id])?;
-    conn.execute("DELETE FROM _views WHERE table_id=?1", [sheet.id])?;
     for (position, field) in sheet.fields.iter().enumerate() {
         conn.execute(
             "INSERT INTO _fields VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -565,20 +575,6 @@ fn apply_sheet(
                 field.kind,
                 field.options.to_string(),
                 field.description
-            ],
-        )?;
-    }
-    for (position, view) in sheet.views.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO _views VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                view.id,
-                sheet.id,
-                sheet.name,
-                view.name,
-                position,
-                view.kind,
-                view.config.to_string()
             ],
         )?;
     }
@@ -646,6 +642,56 @@ mod tests {
     }
 
     #[test]
+    fn sheet_config_round_trips_and_legacy_views_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.sqlite");
+        let book = Book {
+            sheets: vec![Sheet {
+                id: 1,
+                name: "任务".into(),
+                fields: vec![Field {
+                    id: 2,
+                    name: "标题".into(),
+                    kind: "text".into(),
+                    options: serde_json::json!({}),
+                    description: String::new(),
+                }],
+                records: Vec::new(),
+                config: serde_json::json!({ "row_height": "tall", "sorts": [{ "field": 2, "desc": true }] }),
+                next_auto: 1,
+            }],
+        };
+        write(&path, &book, None).unwrap();
+        let reread: Book = serde_json::from_str(&read(&path).unwrap().unwrap()).unwrap();
+        assert_eq!(reread.sheets[0].config["row_height"], "tall");
+        assert_eq!(reread.sheets[0].config["sorts"][0]["field"], 2);
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "UPDATE _tables SET config='{}';
+             CREATE TABLE _views (id INTEGER PRIMARY KEY,table_id INTEGER,table_name TEXT,name TEXT,position INTEGER,type TEXT,config TEXT);
+             INSERT INTO _views VALUES (9,1,'任务','全部',0,'grid','{\"row_height\":\"medium\"}');",
+        )
+        .unwrap();
+        drop(conn);
+        let legacy: Book = serde_json::from_str(&read(&path).unwrap().unwrap()).unwrap();
+        assert_eq!(legacy.sheets[0].config["row_height"], "medium");
+
+        let mut migrated = legacy;
+        migrated.sheets[0].config = serde_json::json!({ "row_height": "short" });
+        write(&path, &migrated, None).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let views: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema WHERE name='_views'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(views, 0);
+        let config: String = conn
+            .query_row("SELECT config FROM _tables WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert!(config.contains("short"));
+    }
+
+    #[test]
     fn note_schema_and_wal_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("project.sqlite");
@@ -660,12 +706,7 @@ mod tests {
                     options: serde_json::json!({}),
                     description: String::new(),
                 }],
-                views: vec![View {
-                    id: 3,
-                    name: "全部".into(),
-                    kind: "grid".into(),
-                    config: serde_json::json!({}),
-                }],
+                config: serde_json::json!({}),
                 next_auto: 2,
                 records: vec![Record {
                     id: 4,

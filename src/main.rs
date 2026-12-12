@@ -64,12 +64,27 @@ async fn set_history_policy(
     let current = session.lock().unwrap();
     let library = current.as_ref().ok_or(NO_LIBRARY)?;
     let listing = library.listing()?;
+    if policy.days == 0 && policy.latest == 0 {
+        return Err("保留天数和版本数不能同时为 0。".into());
+    }
     policy.store(&home)?;
     app.state::<ExternalDocuments>()
         .set_history_retention(policy);
     let mut report = history_retention::clean_standalone(&home, policy);
     report.merge(check_history(app, library, &listing, policy)?);
     Ok(report)
+}
+
+#[tauri::command]
+async fn library_usage(session: State<'_, Session>) -> Result<workspace::Usage> {
+    let (root, metadata) = {
+        let guard = session.lock().map_err(|_| "资料库状态不可用。".to_owned())?;
+        let library = guard.as_ref().ok_or(NO_LIBRARY)?;
+        (library.root.clone(), library.metadata_path())
+    };
+    tauri::async_runtime::spawn_blocking(move || workspace::Usage::measure(&root, &metadata))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn check_history_on_open(
@@ -133,6 +148,16 @@ fn list(session: State<'_, Session>) -> Result<workspace::Listing> {
         .as_ref()
         .ok_or(NO_LIBRARY)?
         .listing()
+}
+
+#[tauri::command]
+fn entry_usage(path: String, session: State<'_, Session>) -> Result<workspace::EntryUsage> {
+    session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(NO_LIBRARY)?
+        .entry_usage(&path)
 }
 
 #[tauri::command]
@@ -475,6 +500,8 @@ fn main() -> ExitCode {
                 history,
                 history_policy,
                 set_history_policy,
+                library_usage,
+                entry_usage,
                 search,
                 startup_library,
                 select_folder,

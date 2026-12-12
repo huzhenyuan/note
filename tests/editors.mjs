@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {test} from "node:test";
 import {parseMarkdown, editMarkdownBlock, changeMarkdownTable, markdownFind, setFrontMatter, shiftMarkdownIndent, markdownClipboardText} from "../ui/markdown.js";
-import {newField,newSheet,newRecord,newView,computedValue,filteredRecords,parseCell,parseDelimited,formatDelimited,evaluateFormula,normalizeBook} from "../ui/database-model.js";
+import {newField,newSheet,newRecord,computedValue,filteredRecords,parseCell,parseDelimited,formatDelimited,evaluateFormula,normalizeBook} from "../ui/database-model.js";
 import {newElement,nearestBinding,updateBindings,project,duplicateElements,unionBounds,svgBoard,reconcileScene} from "../ui/board-model.js";
 import {EditHistory,typingGroup} from "../ui/edit-history.js";
 
@@ -103,13 +103,12 @@ test("formulas and lookup use real record values and reject cycles",()=>{
   assert.throws(()=>computedValue(book,first,row,total),/循环/);
 });
 
-test("database typed edits and view state preserve sort input records and CSV",()=>{
+test("database typed edits and table display settings preserve sort input records and CSV",()=>{
   const book=normalizeBook({fields:["标题","评分"],rows:[["含,逗号","★★★★"],["换\n行","★★"]]});
   const [sheet]=book.sheets,[title,rating]=sheet.fields;
   assert.equal(sheet.records[0].values[rating.id],4);
-  const view=newView();
-  view.config={filter:{all:true,conds:[{field:rating.id,op:"Ge",value:"2"}]},sorts:[{field:rating.id}]};
-  assert.deepEqual(filteredRecords(book,sheet,view).map(row=>row.values[title.id]),["换\n行","含,逗号"]);
+  sheet.config={filter:{all:true,conds:[{field:rating.id,op:"Ge",value:"2"}]},sorts:[{field:rating.id}]};
+  assert.deepEqual(filteredRecords(book,sheet).map(row=>row.values[title.id]),["换\n行","含,逗号"]);
   assert.equal(sheet.records[0].values[title.id],"含,逗号");
   assert.throws(()=>parseCell(rating,"8"),/评分/);
   const values=[["标题","备注"],["A, B",'"引用"\r\n下一行']];

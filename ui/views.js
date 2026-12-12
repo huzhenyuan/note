@@ -65,7 +65,8 @@ export function chrome(s, entry, label) {
     button("switch-tab",(tab.pinned?icon("pin",12)+" ":"")+esc(label(tab.path)),{value:index,cls:"tab-label"})+
     (!tab.pinned?iconButton("close-tab","close","关闭标签页",index):"")+'</div>').join("")+iconButton("new-tab","plus","新标签页")+'</nav>':"";
   return tabs+'<header class="topbar"><div class="crumb">'+(!s.side?iconButton("side","panel","展开侧栏"):"")+
-    (entry.path===SETTINGS?'<strong>设置</strong>':button("open",esc(s.name),{value:""})+breadcrumbs)+'</div><div class="top-actions">'+
+    (entry.path===SETTINGS?'<strong>设置</strong>':button("open",esc(s.name),{value:""})+breadcrumbs)+'</div>'+
+    '<div class="top-usage" id="usage" hidden></div><div class="top-actions">'+
     (entry.path!==SETTINGS?iconButton("new","plus","新建",entry.kind==="folder"?entry.path:parent(entry.path)):"")+
     (entry.kind==="folder"?iconButton("views","grid","显示"):"")+iconButton("search","search","搜索文档 (Ctrl+J)")+
     (["doc","md"].includes(entry.kind)&&s.prefs.outline!=="hidden"?outlineToggle():"")+

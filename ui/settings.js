@@ -1,4 +1,4 @@
-import {button,iconButton,esc,date,names,AUTH_NAME,AUTH_SYSTEM,IS_MAC} from "./common.js";
+import {button,iconButton,esc,date,names,bytes,AUTH_NAME,AUTH_SYSTEM,IS_MAC} from "./common.js";
 
 export const settingsSections=["通用","外观","编辑","Agent","快捷键","同步","网络和隐私","回收站","关于"];
 export const editableShortcuts=[
@@ -64,7 +64,7 @@ export function settingsContent(s){
       pref("退格键回到标题","在 Markdown 正文开头按退格键时将光标移到标题。",toggle("backToTitle","退格键回到标题",p.backToTitle)),
       pref("中英文之间自动加空格","在 Markdown 普通正文输入时调整中英文和数字的边界。",toggle("autoSpace","中英文之间自动加空格",p.autoSpace))
     ])+group("版本历史",[
-      pref("全局保留天数和最近版本数","打开资料库时清理同时超出两项保留范围的版本。",button("history-policy","更改保留规则…",{cls:"secondary"}))
+      pref("全局保留天数和最近版本数",("超出保留天数或版本数的历史会被删除。"+(s.usage?"当前占用 "+bytes(s.usage.total)+"，其中版本历史 "+bytes(s.usage.history)+"。":"")),button("history-policy","更改保留规则…",{cls:"secondary"}))
     ])+group("新建",[
       pref("快捷新建默认类型","按 Ctrl+N 新建时使用该类型。",options("newType","快捷新建默认类型",[["remember","记住上次"],...["doc","md","db","board"].map(key=>[key,names[key]])],p.newType))
     ])+group("评论",[

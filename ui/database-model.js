@@ -15,11 +15,8 @@ export function dbId(){
 export function newField(name,type="text",options={}){
   return {id:dbId(),name,type,options,description:""};
 }
-export function newView(name="全部"){
-  return {id:dbId(),name,type:"grid",config:{}};
-}
 export function newSheet(name,fields=[newField("标题")]){
-  return {id:dbId(),name,fields,records:[],views:[newView()],next_auto:1};
+  return {id:dbId(),name,fields,records:[],config:{},next_auto:1};
 }
 export function newRecord(sheet){
   const now=new Date().toISOString();
@@ -37,8 +34,11 @@ export function normalizeBook(raw){
   if(Array.isArray(raw?.sheets)&&raw.sheets.length){
     for(const sheet of raw.sheets){
       for(const field of sheet.fields)field.options??={};
-      if(!sheet.views.length)sheet.views.push(newView());
-      for(const view of sheet.views)view.config??={};
+      if(sheet.views?.length){
+        if(!sheet.config||!Object.keys(sheet.config).length)sheet.config=sheet.views[0].config||{};
+        delete sheet.views;
+      }
+      sheet.config??={};
     }
     return raw;
   }
@@ -245,7 +245,7 @@ export function condition(value,cond){
   return true;
 }
 
-export function filteredRecords(book,sheet,view,search=""){
+export function filteredRecords(book,sheet,search=""){
   const fields=new Map(sheet.fields.map(col=>[col.id,col]));
   const cache=new Map();
   const get=(record,id)=>{
@@ -257,14 +257,14 @@ export function filteredRecords(book,sheet,view,search=""){
     }
     return cache.get(key);
   };
-  const filter=view.config.filter, query=search.trim().toLowerCase();
+  const settings=sheet.config||{},filter=settings.filter, query=search.trim().toLowerCase();
   const result=sheet.records.filter(record=>{
     const conds=filter?.conds?.filter(cond=>fields.has(cond.field))||[];
     const matches=cond=>condition(get(record,cond.field),cond);
     if(conds.length&&!(filter.all===false?conds.some(matches):conds.every(matches)))return false;
     return !query||sheet.fields.some(field=>displayCell(get(record,field.id),field).toLowerCase().includes(query));
   });
-  const sorts=[...(view.config.groups||[]),...(view.config.sorts||[])].filter(sort=>fields.has(sort.field));
+  const sorts=[...(settings.groups||[]),...(settings.sorts||[])].filter(sort=>fields.has(sort.field));
   if(sorts.length)result.sort((a,b)=>{
     for(const {field,desc} of sorts){
       const x=get(a,field),y=get(b,field);
@@ -310,5 +310,156 @@ export function formatMarkdownTable(rows){
   const line=items=>"| "+items.map(item=>String(item??"").replaceAll("|","\\|").replace(/\r\n?|\n/g,"<br>")).join(" | ")+" |";
   if(!rows.length)return "";
   return [line(rows[0]),line(rows[0].map(()=>"---")),...rows.slice(1).map(line)].join("\n");
+}
+
+export const fieldHints={
+  text:"任意文字，适合名称、备注",number:"数值，可设置小数位和千分位",single_select:"一个预设选项，适合状态、优先级",
+  multi_select:"多个预设选项，适合标签",person:"参与人，可填多个名字",date:"日期，可选是否显示时间",checkbox:"勾选或未勾选",
+  attachment:"文件列表，文件本身保存在资料库附件目录",url:"带协议的链接",email:"邮箱地址",phone:"电话号码",
+  location:"地点或坐标",barcode:"扫码得到的编码",progress:"0 到 100% 的进度",currency:"带货币符号的金额",
+  rating:"星级评分",formula:"用 {字段名} 和函数计算",link:"指向另一张表的记录",lookup:"通过关联字段取值并汇总",
+  note:"指向资料库里的一篇笔记",auto_number:"按记录顺序自动编号",created_time:"记录创建时间",modified_time:"记录最后修改时间"
+};
+
+export const typeGroups=[
+  {label:"基础",types:["text","number","date","checkbox","single_select","multi_select","email","url","phone","location","barcode"]},
+  {label:"业务",types:["progress","currency","rating","auto_number","created_time","modified_time"]},
+  {label:"关系",types:["attachment","link","lookup","note","formula"]}
+];
+
+const day=offset=>{
+  const value=new Date();
+  value.setDate(value.getDate()+offset);
+  const pad=number=>String(number).padStart(2,"0");
+  return value.getFullYear()+"-"+pad(value.getMonth()+1)+"-"+pad(value.getDate());
+};
+
+export const templates=[
+  {id:"blank",name:"空白表",note:"只有一个「名称」字段，从零开始",fields:[{name:"名称"}],samples:[]},
+  {id:"task",name:"任务管理",note:"任务、状态、优先级、截止日期、负责人",fields:[
+    {name:"任务"},{name:"状态",type:"single_select",choices:["未开始","进行中","已完成"]},
+    {name:"优先级",type:"single_select",choices:["高","中","低"]},{name:"截止日期",type:"date"},{name:"负责人",type:"person"}
+  ],samples:[
+    ["梳理需求","进行中","高",day(2),"我"],
+    ["设计评审","未开始","中",day(4),""],
+    ["发布 0.1","已完成","低",day(-2),"我"]
+  ]},
+  {id:"project",name:"项目",note:"名称、状态、起止时间、负责人",fields:[
+    {name:"项目名称"},{name:"状态",type:"single_select",choices:["未启动","进行中","已归档"]},
+    {name:"开始日期",type:"date"},{name:"截止日期",type:"date"},{name:"负责人",type:"person"}
+  ],samples:[
+    ["笔记 0.3","进行中",day(-6),day(20),"我"],
+    ["移动端适配","未启动",day(8),day(30),""],
+    ["内容迁移","已归档",day(-40),day(-10),"我"]
+  ]},
+  {id:"reading",name:"读书清单",note:"书名、作者、阅读状态、评分",fields:[
+    {name:"书名"},{name:"作者"},{name:"状态",type:"single_select",choices:["未开始","在读","已读完"]},
+    {name:"评分",type:"rating",options:{max:5}},{name:"读完日期",type:"date"}
+  ],samples:[
+    ["深度工作","卡尔·纽波特","在读",4,""],
+    ["设计心理学","唐纳德·诺曼","已读完",5,day(-5)],
+    ["代码整洁之道","Robert C. Martin","未开始",0,""]
+  ]},
+  {id:"crm",name:"客户",note:"客户、联系人、阶段、下次跟进",fields:[
+    {name:"客户"},{name:"联系人"},{name:"阶段",type:"single_select",choices:["线索","沟通中","已成交"]},
+    {name:"邮箱",type:"email"},{name:"下次跟进",type:"date"}
+  ],samples:[
+    ["青禾设计","林一","沟通中","lin@qinghe.example",day(3)],
+    ["远山科技","周工","线索","zhou@yuanshan.example",day(7)],
+    ["湖光文创","陈默","已成交","chen@huguang.example",day(-1)]
+  ]},
+  {id:"calendar",name:"内容日历",note:"标题、渠道、状态、发布日期",fields:[
+    {name:"标题"},{name:"渠道",type:"single_select",choices:["公众号","小红书","视频号"]},
+    {name:"状态",type:"single_select",choices:["选题","撰写","已发布"]},{name:"发布日期",type:"date"}
+  ],samples:[
+    ["本地优先的笔记应用","公众号","撰写",day(2)],
+    ["三条整理技巧","小红书","选题",day(5)],
+    ["版本更新说明","视频号","已发布",day(-3)]
+  ]}
+];
+
+export function buildSheet(name,template){
+  const spec=template||templates[0];
+  const fields=spec.fields.map(item=>{
+    const options={...(item.options||{})};
+    if(item.choices)options.options=item.choices.map((choice,index)=>({id:dbId(),name:choice,color:index%palette.length}));
+    return newField(item.name,item.type||"text",options);
+  });
+  const sheet=newSheet(name,fields);
+  const remember=(field,value)=>{
+    if(["single_select","multi_select","person"].includes(field.type)){
+      const list=field.options.options??=[];
+      for(const label of Array.isArray(value)?value:[value]){
+        if(label&&!list.some(entry=>entry.name===label))list.push({id:dbId(),name:label,color:list.length%palette.length});
+      }
+    }
+  };
+  for(const line of spec.samples||[]){
+    const record=newRecord(sheet);
+    fields.forEach((field,index)=>{
+      const raw=line[index];
+      if(raw===undefined||raw===null||raw==="")return;
+      remember(field,raw);
+      try{record.values[field.id]=parseCell(field,raw);}catch{}
+    });
+    sheet.records.push(record);
+  }
+  return sheet;
+}
+
+export function uniqueName(items,base,nameOf=item=>item.name){
+  const used=new Set(items.map(item=>String(nameOf(item)).toLowerCase()));
+  if(!used.has(base.toLowerCase()))return base;
+  let count=2;
+  while(used.has((base+" "+count).toLowerCase()))count++;
+  return base+" "+count;
+}
+
+export function copySheet(book,sheet,withRecords,name){
+  const used=new Set();
+  for(const item of book.sheets){
+    used.add(item.id);
+    for(const field of item.fields)used.add(field.id);
+    for(const row of item.records)used.add(row.id);
+  }
+  const fresh=()=>{
+    let value=dbId();
+    while(used.has(value))value=dbId();
+    used.add(value);
+    return value;
+  };
+  const fields=sheet.fields.map(field=>({...structuredClone(field),id:fresh()}));
+  const map=new Map(sheet.fields.map((field,index)=>[field.id,fields[index].id]));
+  const remap=value=>map.get(value)??value;
+  const config=source=>{
+
+    const copy=structuredClone(source||{});
+    for(const key of ["hidden","nowrap","order"]){
+      if(Array.isArray(copy[key]))copy[key]=copy[key].map(remap).filter(id=>fields.some(field=>field.id===id));
+    }
+    for(const key of ["sorts","groups"]){
+      if(Array.isArray(copy[key]))copy[key]=copy[key].map(item=>({...item,field:remap(item.field)}))
+        .filter(item=>fields.some(field=>field.id===item.field));
+    }
+    if(copy.filter){
+      copy.filter={...copy.filter,conds:(copy.filter.conds||[]).map(item=>({...item,field:remap(item.field)}))
+        .filter(item=>fields.some(field=>field.id===item.field))};
+    }
+    if(copy.widths)copy.widths=Object.fromEntries(Object.entries(copy.widths).map(([key,value])=>[remap(Number(key)),value]));
+    if(Array.isArray(copy.colors)){
+      copy.colors=copy.colors.map(rule=>({...rule,filter:{...(rule.filter||{}),
+        conds:(rule.filter?.conds||[]).map(item=>({...item,field:remap(item.field)}))}}));
+    }
+    return copy;
+  };
+  const settings=config(sheet.config);
+  const records=withRecords?sheet.records.map(row=>{
+    const values={};
+    sheet.fields.forEach((field,index)=>{
+      if(Object.hasOwn(row.values,field.id))values[fields[index].id]=structuredClone(row.values[field.id]);
+    });
+    return {...structuredClone(row),id:fresh(),values};
+  }):[];
+  return {id:fresh(),name,fields,records,config:settings,next_auto:sheet.next_auto};
 }
 

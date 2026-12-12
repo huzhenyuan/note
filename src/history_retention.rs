@@ -20,13 +20,26 @@ impl Default for HistoryRetention {
 }
 
 impl HistoryRetention {
+    /// 两个条件同时生效：天数窗口和条数上限取较小值，任一条件超出就删除。
+    /// 某一项为 0 表示关闭该项限制。
+    fn keep_count(self, within_days: usize, total: usize) -> usize {
+        let by_days = if self.days == 0 { usize::MAX } else { within_days };
+        let by_count = if self.latest == 0 { usize::MAX } else { self.latest as usize };
+        by_days.min(by_count).min(total)
+    }
+
     pub(crate) fn should_prune(self, dates: impl ExactSizeIterator<Item = u64>, now: u64) -> bool {
         let total = dates.len();
-        if total <= self.latest as usize {
+        if total == 0 {
             return false;
         }
         let cutoff = now.saturating_sub(u64::from(self.days) * DAY);
-        self.days == 0 || dates.into_iter().any(|date| date < cutoff)
+        let within = if self.days == 0 {
+            total
+        } else {
+            dates.filter(|date| *date >= cutoff).count()
+        };
+        self.keep_count(within, total) < total
     }
 
     pub(crate) fn prune<T>(
@@ -38,12 +51,15 @@ impl HistoryRetention {
         versions.sort_by_key(|item| date(item));
         versions.reverse();
         let cutoff = now.saturating_sub(u64::from(self.days) * DAY);
-        let keep = versions
-            .iter()
-            .take_while(|item| self.days != 0 && date(item) >= cutoff)
-            .count()
-            .max(self.latest as usize)
-            .min(versions.len());
+        let within = if self.days == 0 {
+            versions.len()
+        } else {
+            versions
+                .iter()
+                .take_while(|item| date(item) >= cutoff)
+                .count()
+        };
+        let keep = self.keep_count(within, versions.len());
         let removed = versions.split_off(keep);
         versions.reverse();
         removed
@@ -201,20 +217,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preserves_the_union_of_recent_days_and_latest_versions() {
+    fn keeps_only_versions_inside_both_limits() {
         let now = 60 * DAY;
         let policy = HistoryRetention::default();
-        let mut few = (0..20)
-            .map(|day| day * DAY)
-            .chain([40 * DAY, now])
-            .collect();
-        assert_eq!(policy.prune(&mut few, now, |date| *date).len(), 12);
-        assert_eq!(few.len(), 10);
-        assert_eq!(few[0], 12 * DAY);
-        let mut frequent = (0..=60).map(|day| day * DAY).collect();
-        assert_eq!(policy.prune(&mut frequent, now, |date| *date).len(), 30);
-        assert_eq!(frequent.len(), 31);
-        assert_eq!(frequent[0], now - 30 * DAY);
+        let mut frequent = (0..=60).map(|day| day * DAY).collect::<Vec<_>>();
+        assert_eq!(policy.prune(&mut frequent, now, |date| *date).len(), 51);
+        assert_eq!(frequent.len(), 10);
+        assert_eq!(frequent[0], 51 * DAY);
+        assert_eq!(frequent[9], now);
+
+        let mut expired = (0..10).map(|day| day * DAY).collect::<Vec<_>>();
+        assert_eq!(policy.prune(&mut expired, now, |date| *date).len(), 10);
+        assert!(expired.is_empty());
+
+        let mut recent = vec![now - 3 * DAY, now - DAY, now];
+        assert!(policy.prune(&mut recent, now, |date| *date).is_empty());
+        assert_eq!(recent, vec![now - 3 * DAY, now - DAY, now]);
+    }
+
+    #[test]
+    fn zero_turns_off_the_matching_limit() {
+        let now = 60 * DAY;
+        let mut dates = (0..=60).map(|day| day * DAY).collect::<Vec<_>>();
+        HistoryRetention { days: 0, latest: 4 }.prune(&mut dates, now, |date| *date);
+        assert_eq!(dates, vec![57 * DAY, 58 * DAY, 59 * DAY, now]);
+
+        let mut dates = (0..=60).map(|day| day * DAY).collect::<Vec<_>>();
+        HistoryRetention { days: 2, latest: 0 }.prune(&mut dates, now, |date| *date);
+        assert_eq!(dates, vec![58 * DAY, 59 * DAY, now]);
     }
 
     #[test]
@@ -231,10 +261,11 @@ mod tests {
         let policy = HistoryRetention::default();
         let mut report = HistoryCleanup::default();
         clean_history_dirs(&history, policy, now, &mut report);
-        assert_eq!(report.removed, 4);
+        assert_eq!(report.removed, 12);
         assert_eq!(report.failures, 0);
-        assert_eq!(fs::read_dir(&bucket).unwrap().count(), 11);
-        assert!(bucket.join(format!("{}-snapshot", 5 * DAY)).is_file());
+        assert_eq!(fs::read_dir(&bucket).unwrap().count(), 3);
+        assert!(!bucket.join(format!("{}-snapshot", 5 * DAY)).exists());
+        assert!(bucket.join(format!("{}-snapshot", now - DAY)).is_file());
         assert!(bucket.join("notes.txt").is_file());
         policy.store(temp.path()).unwrap();
         assert_eq!(HistoryRetention::load(temp.path()).unwrap(), policy);

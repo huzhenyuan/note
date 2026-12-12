@@ -249,6 +249,70 @@ pub(crate) struct Trash {
     pub(crate) date: u64,
 }
 
+#[derive(Serialize, Debug)]
+pub struct Usage {
+    pub total: u64,
+    pub history: u64,
+    pub versions: usize,
+}
+
+impl Usage {
+    pub fn measure(root: &Path, metadata: &Path) -> Self {
+        let mut total = used_bytes(root);
+        if !metadata.starts_with(root) {
+            total += used_bytes(metadata);
+        }
+        let history = metadata.join("history");
+        let mut bytes = 0;
+        let mut versions = 0;
+        for path in files(&history) {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if crate::history_retention::snapshot_date(name).is_none() {
+                continue;
+            }
+            versions += 1;
+            bytes += fs::metadata(&path).map_or(0, |meta| meta.len());
+        }
+        Self { total, history: bytes, versions }
+    }
+}
+
+#[derive(Serialize, Debug)]
+pub struct EntryUsage {
+    pub total: u64,
+    pub history: u64,
+    pub versions: usize,
+    pub encrypted: bool,
+}
+
+fn files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        if is_link(&directory) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(ty) if ty.is_dir() && !is_link(&path) => pending.push(path),
+                Ok(ty) if ty.is_file() && !is_link(&path) => found.push(path),
+                _ => (),
+            }
+        }
+    }
+    found
+}
+
+fn used_bytes(root: &Path) -> u64 {
+    files(root)
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Table {
     fields: Vec<String>,
@@ -604,8 +668,41 @@ impl Library {
         Ok(folder)
     }
 
-    pub(crate) fn metadata_path(&self) -> PathBuf {
+    pub fn metadata_path(&self) -> PathBuf {
         self.metadata_dir.clone().unwrap_or_else(|| self.root.join(PRIVATE))
+    }
+
+    /// 单个条目的占用：文件自身字节，加上该文件的明文历史快照。
+    /// 加密文件的正文和历史同在一个容器里，历史无法单独计量，按整体计入 total。
+    pub fn entry_usage(&self, relative: &str) -> Result<EntryUsage> {
+        let path = self.resolve(relative)?;
+        let encrypted = protected_file::protected(&path);
+        let meta = path.symlink_metadata().map_err(message)?;
+        let total = if meta.is_dir() { used_bytes(&path) } else { meta.len() };
+        if encrypted || meta.is_dir() {
+            return Ok(EntryUsage { total, history: 0, versions: 0, encrypted });
+        }
+        let folder = self
+            .metadata_path()
+            .join("history")
+            .join(stamp(self.relative(&path)?.as_bytes()));
+        let mut history = 0;
+        let mut versions = 0;
+        if let Ok(items) = fs::read_dir(&folder) {
+            for item in items.flatten() {
+                let name = item.file_name();
+                if crate::history_retention::snapshot_date(&name.to_string_lossy()).is_none() {
+                    continue;
+                }
+                if let Ok(meta) = item.metadata() {
+                    if meta.is_file() {
+                        versions += 1;
+                        history += meta.len();
+                    }
+                }
+            }
+        }
+        Ok(EntryUsage { total, history, versions, encrypted })
     }
 
     fn private(&self) -> Result<PathBuf> {
@@ -643,7 +740,7 @@ impl Library {
                 let sample: Table = serde_json::from_str(text).map_err(message)?;
                 crate::database::write(
                     &self.resolve(&target)?,
-                    &initial_book(name, sample),
+                    &initial_book(sample),
                     Some(&current.revision),
                 )?;
             } else {
@@ -1089,7 +1186,7 @@ impl Library {
                 let temp = NamedTempFile::new_in(&parent).map_err(message)?;
                 crate::database::write(
                     temp.path(),
-                    &initial_book(name, serde_json::from_str(&initial).map_err(message)?),
+                    &initial_book(serde_json::from_str(&initial).map_err(message)?),
                     None,
                 )?;
                 temp.persist_noclobber(&path).map_err(message)?;
@@ -1401,16 +1498,8 @@ fn table_connection_text(connection: &Connection) -> Result<String> {
         .map_err(|_| unsupported())
 }
 
-fn initial_book(name: &str, data: Table) -> crate::database::Book {
-    use crate::database::{Book, Field, Record, Sheet, View};
-    let name = if name.eq_ignore_ascii_case("id")
-        || name.starts_with('_')
-        || name.to_ascii_lowercase().starts_with("sqlite_")
-    {
-        "数据表"
-    } else {
-        name
-    };
+fn initial_book(data: Table) -> crate::database::Book {
+    use crate::database::{Book, Field, Record, Sheet};
     let fields = data
         .fields
         .iter()
@@ -1466,16 +1555,11 @@ fn initial_book(name: &str, data: Table) -> crate::database::Book {
     Book {
         sheets: vec![Sheet {
             id: 1,
-            name: name.into(),
+            name: "main".into(),
             next_auto: records.len() as u64 + 1,
             fields,
             records,
-            views: vec![View {
-                id: 1 << 20,
-                name: "全部".into(),
-                kind: "grid".into(),
-                config: serde_json::json!({}),
-            }],
+            config: serde_json::json!({}),
         }],
     }
 }
@@ -1722,6 +1806,65 @@ mod tests {
         assert_eq!(versions.len(), 1);
         assert_eq!(reopened.change("snapshot", &path, &versions[0].id).unwrap(), text);
         assert_eq!(reopened.read(&path).unwrap().text, opened.text);
+    }
+
+    #[test]
+    fn usage_counts_library_and_history_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = Library::open(directory.path().into()).unwrap();
+        let path = library.create("", "md", "统计").unwrap();
+        let opened = library.read(&path).unwrap();
+        let saved = library.save(&path, "第一版", &opened.revision).unwrap();
+        library.save(&path, "第二版", &saved).unwrap();
+        let usage = Usage::measure(&library.root, &library.metadata_path());
+        assert!(usage.total > 0);
+        assert_eq!(usage.versions, 2);
+        assert!(usage.history > 0 && usage.history < usage.total, "{usage:?}");
+    }
+
+    #[test]
+    fn entry_usage_counts_only_the_opened_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = Library::open_existing(directory.path()).unwrap();
+        let path = library.create("", "md", "统计").unwrap();
+        let opened = library.read(&path).unwrap();
+        let saved = library.save(&path, "第一版", &opened.revision).unwrap();
+        library.save(&path, "第二版", &saved).unwrap();
+        library.create("", "md", "旁的文件").unwrap();
+        let usage = library.entry_usage(&path).unwrap();
+        assert!(!usage.encrypted);
+        assert_eq!(usage.versions, 2);
+        assert!(usage.total > 0 && usage.history > 0);
+        assert_eq!(usage.total, fs::metadata(library.resolve(&path).unwrap()).unwrap().len());
+        let other = library.entry_usage("旁的文件.md").unwrap();
+        assert_eq!(other.versions, 0);
+        assert_eq!(other.history, 0);
+    }
+
+    #[test]
+    fn new_database_starts_with_one_main_sheet() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = Library::open_existing(directory.path()).unwrap();
+        let path = library.create("", "db", "未命名数据库").unwrap();
+        let text = library.read(&path).unwrap().text;
+        let book: crate::database::Book = serde_json::from_str(&text).unwrap();
+        assert_eq!(book.sheets.len(), 1);
+        assert_eq!(book.sheets[0].name, "main");
+        assert!(book.sheets[0].records.is_empty());
+        assert!(book.sheets[0].fields.iter().any(|field| field.name == "标题"));
+        let connection = Connection::open(library.resolve(&path).unwrap()).unwrap();
+        let total: i64 = connection
+            .query_row("SELECT count(*) FROM pragma_table_info('main')", [], |row| row.get(0))
+            .unwrap();
+        let shown: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_xinfo('main') WHERE substr(name,1,1) <> '_'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 8);
+        assert_eq!(shown, 2);
     }
 
     #[test]
