@@ -484,7 +484,7 @@ impl Unlocked {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use crate::workspace::Library;
+    use crate::workspace::{note_relative, Library};
 
     #[test]
     fn cleans_matching_encrypted_history_without_changing_current_text() {
@@ -600,6 +600,7 @@ mod tests {
         let folder = library.change("create:folder", "", "当前目录").unwrap();
         let path = library.change("create:md", &folder, "当前笔记").unwrap();
         let physical = root.join(&path);
+        let sealed = root.join(note_relative(&path));
         if let Some(source) = std::env::var_os("NOTE_EXISTING_MARKDOWN_FIXTURE") {
             fs::copy(source, &physical).unwrap();
         } else {
@@ -613,6 +614,7 @@ mod tests {
         library
             .enable_file_encryption(&path, &revision, &home, pin, &recovery)
             .unwrap();
+        assert!(protected(&sealed) && !physical.exists());
         drop(library);
 
         let reopened = Library::open(root.clone()).unwrap();
@@ -620,7 +622,7 @@ mod tests {
         assert!(reopened
             .disable_file_encryption(&path, &home, "00000000")
             .is_err());
-        assert!(protected(&physical));
+        assert!(protected(&sealed));
         reopened.unlock_file(&path, &home, pin, None).unwrap();
         let document = reopened.read(&path).unwrap();
         let final_text = format!("{second}\r\n加密状态下编辑。\n");
@@ -650,10 +652,11 @@ mod tests {
         fs::write(&retry_marker, "独立历史冲突").unwrap();
         assert!(reopened.disable_file_encryption(&path, &home, pin).is_err());
         assert_eq!(fs::read_to_string(&retry_marker).unwrap(), "独立历史冲突");
-        assert!(protected(&physical));
+        assert!(protected(&sealed));
         fs::write(&retry_marker, &expected[0].2).unwrap();
 
         reopened.disable_file_encryption(&path, &home, pin).unwrap();
+        assert!(!sealed.exists());
         assert!(!protected(&physical));
         assert_eq!(fs::read(&physical).unwrap(), final_text.as_bytes());
         assert_eq!(snapshots(&reopened), expected);
@@ -698,13 +701,15 @@ mod tests {
             0
         );
         let listing = library.listing().unwrap();
+        let sealed_relative = note_relative(&path);
         let entry = listing
             .entries
             .iter()
-            .find(|entry| entry.path == path)
+            .find(|entry| entry.path == sealed_relative)
             .unwrap();
         assert!(entry.encrypted && entry.locked);
         assert_eq!(entry.name, "加密样本");
+        assert!(library.root.join(&sealed_relative).is_file() && !physical.exists());
         assert!(!listing.vault && !listing.locked);
         assert!(library.root.join(&neighbor).is_file() && library.read(&neighbor).is_ok());
         assert!(library.read(&path).is_err() && library.history(&path).is_err());
@@ -735,7 +740,7 @@ mod tests {
         reopened
             .unlock_file(&path, &home, "61429402", None)
             .unwrap();
-        let disk = fs::read(&physical).unwrap();
+        let disk = fs::read(library.root.join(&sealed_relative)).unwrap();
         assert!(disk.starts_with(MAGIC));
         for text in ["当前机密标记", "初稿明文标记", "修改后的机密标记"] {
             assert!(!disk
@@ -748,7 +753,7 @@ mod tests {
         }
         let mut tampered = disk;
         *tampered.last_mut().unwrap() ^= 1;
-        fs::write(physical, tampered).unwrap();
+        fs::write(library.root.join(&sealed_relative), tampered).unwrap();
         assert!(reopened.read(&path).is_err());
         assert!(reopened.read(&neighbor).is_ok());
     }

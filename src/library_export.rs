@@ -198,6 +198,7 @@ fn copy_directory(
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use workspace::note_relative;
 
     #[test]
     fn export_keeps_history_and_sqlite_data_and_can_restore_on_another_profile() {
@@ -216,35 +217,37 @@ mod tests {
             library
                 .encrypt_with_master(&path, &revision, &master)
                 .unwrap();
-            path
+            note_relative(&path)
         };
         let path = protect("可恢复笔记");
         let trash_path = protect("回收的笔记");
         let trash_id = library.change("trash", &trash_path, "").unwrap();
         let cipher = fs::read(root.join(&path)).unwrap();
-        let encrypted_db = library.change("create:db", "", "加密数据库").unwrap();
-        let db_path = root.join(&encrypted_db);
+        let plain_db = library.change("create:db", "", "加密数据库").unwrap();
+        let db_path = root.join(&plain_db);
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch("CREATE TABLE other_data(value TEXT); INSERT INTO other_data VALUES ('SQLite private marker');").unwrap();
-        let revision = library.read(&encrypted_db).unwrap().revision;
-        assert!(library.encrypt_with_master(&encrypted_db, &revision, &master).is_err());
+        let revision = library.read(&plain_db).unwrap().revision;
+        assert!(library.encrypt_with_master(&plain_db, &revision, &master).is_err());
         drop(conn);
-        let opened = library.read(&encrypted_db).unwrap();
+        let opened = library.read(&plain_db).unwrap();
         let mut book: serde_json::Value = serde_json::from_str(&opened.text).unwrap();
         book["sheets"][0]["fields"][0]["name"] = "数据库历史".into();
-        library.save(&encrypted_db, &book.to_string(), &opened.revision).unwrap();
-        let before_encryption = library.read(&encrypted_db).unwrap();
-        library.encrypt_with_master(&encrypted_db, &before_encryption.revision, &master).unwrap();
+        library.save(&plain_db, &book.to_string(), &opened.revision).unwrap();
+        let before_encryption = library.read(&plain_db).unwrap();
+        library.encrypt_with_master(&plain_db, &before_encryption.revision, &master).unwrap();
+        let encrypted_db = note_relative(&plain_db);
         assert!(library.read(&encrypted_db).is_err());
         library.unlock_with_master(&encrypted_db, &master).unwrap();
         let open_cipher = library.read(&encrypted_db).unwrap();
         assert_eq!(open_cipher.text, before_encryption.text);
         book["sheets"][0]["fields"][0]["name"] = "加密后修改".into();
         library.save(&encrypted_db, &book.to_string(), &open_cipher.revision).unwrap();
-        let private_db = fs::read(&db_path).unwrap();
-        assert!(protected_file::protected(&db_path));
+        let private_db = fs::read(root.join(&encrypted_db)).unwrap();
+        assert!(protected_file::protected(root.join(&encrypted_db).as_path()));
         assert!(!private_db.windows(21).any(|value| value == b"SQLite private marker"));
         let database = Connection::open(root.join("数据.sqlite")).unwrap();
+
         database.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('正常');").unwrap();
         assert!(root.join("数据.sqlite-wal").is_file());
         let prefs = serde_json::json!({"comments":{"可恢复笔记.md":[]}});
@@ -261,12 +264,15 @@ mod tests {
         let plain_dir = Path::new(&plain.directory);
         let (output, profile) = open_backup(plain_dir).unwrap();
         assert!(profile.is_none());
-        assert!(output.read(&encrypted_db).unwrap().text.contains("加密后修改"));
-        assert_eq!(output.history(&encrypted_db).unwrap().len(), 2);
-        let rebuilt = Connection::open(output.root.join(&encrypted_db)).unwrap();
+        // 明文导出会把文件恢复成不带 .note 的原名。
+        let plain_db = workspace::plain_relative(&encrypted_db);
+        assert!(output.read(&plain_db).unwrap().text.contains("加密后修改"));
+        assert_eq!(output.history(&plain_db).unwrap().len(), 2);
+        let rebuilt = Connection::open(output.root.join(&plain_db)).unwrap();
         assert_eq!(rebuilt.query_row("SELECT value FROM other_data", [], |row| row.get::<_, String>(0)).unwrap(), "SQLite private marker");
         let restored = output.change("restore", &trash_id, "").unwrap();
-        for item in [&path, &restored] {
+        let plain_path = workspace::plain_relative(&path);
+        for item in [&plain_path, &restored] {
             assert_eq!(output.read(item).unwrap().text, "# 第二版\n");
             let history = output.history(item).unwrap();
             assert_eq!(history.len(), 1);
@@ -291,15 +297,16 @@ mod tests {
             prefs
         );
 
-        let orphan = library.change("create:md", "", "旧配置笔记").unwrap();
+        let plain_orphan = library.change("create:md", "", "旧配置笔记").unwrap();
         let old_master = file_protection::provision_hello(&temp.path().join("old")).unwrap();
         library
             .encrypt_with_master(
-                &orphan,
-                &library.read(&orphan).unwrap().revision,
+                &plain_orphan,
+                &library.read(&plain_orphan).unwrap().revision,
                 &old_master,
             )
             .unwrap();
+        let orphan = note_relative(&plain_orphan);
         let before = fs::read_dir(&destination).unwrap().count();
         assert!(export(
             &root,
@@ -349,11 +356,12 @@ mod tests {
         backup_library.unlock_with_master(&encrypted_db, &saved_key).unwrap();
         assert!(backup_library.read(&encrypted_db).unwrap().text.contains("加密后修改"));
         backup_library.decrypt_with_master(&encrypted_db, &saved_key).unwrap();
-        assert_eq!(backup_library.history(&encrypted_db).unwrap().len(), 2);
-        assert!(backup_library.read(&encrypted_db).unwrap().text.contains("加密后修改"));
+        assert_eq!(backup_library.history(&plain_db).unwrap().len(), 2);
+        assert!(backup_library.read(&plain_db).unwrap().text.contains("加密后修改"));
         let backup_lib = Library::open(backup_dir.join("资料库")).unwrap();
         backup_lib.unlock_with_master(&path, &saved_key).unwrap();
         assert_eq!(backup_lib.read(&path).unwrap().text, "# 第二版\n");
+        assert!(backup_lib.root.join(&path).is_file());
         assert!(export(
             &root,
             &root,

@@ -128,11 +128,56 @@ impl SelectedFile {
     }
 }
 
+/// 逐文件加密后的磁盘文件名以 `.note` 结尾。它只是加密标记，类型仍由里面的扩展名决定。
+pub(crate) const NOTE_SUFFIX: &str = "note";
+
+fn has_note_suffix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".note")
+}
+
+fn strip_note_suffix(name: &str) -> &str {
+    if has_note_suffix(name) { &name[..name.len() - 5] } else { name }
+}
+
+/// 相对路径加/去加密标记，供命令层同步前端当前路径使用。
+pub fn note_relative(relative: &str) -> String {
+    if has_note_suffix(file_name(Path::new(relative))) {
+        relative.to_owned()
+    } else {
+        format!("{relative}.{NOTE_SUFFIX}")
+    }
+}
+
+pub fn plain_relative(relative: &str) -> String {
+    let path = Path::new(relative);
+    let name = file_name(path);
+    if has_note_suffix(name) {
+        let parent = relative.strip_suffix(name).unwrap_or("");
+        format!("{parent}{}", strip_note_suffix(name))
+    } else {
+        relative.to_owned()
+    }
+}
+
+/// 用于重命名/复制时保留完整扩展链：`稿件.md` -> `md`，`稿件.md.note` -> `md.note`。
+fn source_extension(path: &Path) -> String {
+    let name = file_name(path);
+    if has_note_suffix(name) {
+        match Path::new(strip_note_suffix(name)).extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if !ext.is_empty() => format!("{ext}.{NOTE_SUFFIX}"),
+            _ => NOTE_SUFFIX.to_owned(),
+        }
+    } else {
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_owned()
+    }
+}
+
 pub(crate) fn kind(path: &Path, is_dir: bool) -> &'static str {
     if is_dir {
         return "folder";
     }
-    match path
+    match Path::new(strip_note_suffix(file_name(path)))
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
@@ -166,7 +211,9 @@ pub(crate) fn display_name(path: &Path, is_dir: bool) -> &str {
     if is_dir {
         file_name(path)
     } else {
-        path.file_stem()
+        let name = strip_note_suffix(file_name(path));
+        Path::new(name)
+            .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
     }
@@ -464,6 +511,8 @@ impl Library {
         let resource = kind(&path, false);
         if !matches!(resource, "md" | "doc" | "board" | "db") { return Err("请选择文档、画板或数据库。".into()); }
         if protected_file::protected(&path) { return Err("此文件已经加密。".into()); }
+        let target = path.with_file_name(format!("{}.{}", file_name(&path), NOTE_SUFFIX));
+        if target != path && target.symlink_metadata().is_ok() { return Err("已有同名的加密文件，无法重命名。".into()); }
         let database_guard = if resource == "db" { Some(protected_file::guard_database(&path)?) } else { None };
         let bytes = protected_file::read_bytes(&path)?;
         if stamp(&bytes) != revision { return Err("文件已从外部变更，请重新打开后重试。".into()); }
@@ -496,6 +545,7 @@ impl Library {
         history.sort_by(|a,b| a.id.cmp(&b.id));
         drop(database_guard);
         seal(&path, &bytes, &ProtectedContent { text, history })?;
+        if target != path { move_new(&path, &target)?; }
         let unreplaced = migrated.into_iter().filter(|path| fs::remove_file(path).is_err()).count();
         Ok(unreplaced)
     }
@@ -522,7 +572,18 @@ impl Library {
 
     pub fn migrate_file_protection(&self, relative: &str, home: &Path, old_pin: &str, master: &MasterKey) -> Result<()> {
         let path = self.resolve(relative)?;
+        // resolve 可能已经落到 `.note` 文件上，避免重复追加后缀。
+        let name = file_name(&path);
+        let target = if has_note_suffix(name) {
+            path.clone()
+        } else {
+            path.with_file_name(format!("{}.{}", name, NOTE_SUFFIX))
+        };
+        if target != path && target.symlink_metadata().is_ok() {
+            return Err("已有同名的加密文件，无法重命名。".into());
+        }
         protected_file::migrate(&path, home, old_pin, master)?;
+        if target != path { move_new(&path, &target)?; }
         self.protected_files.borrow_mut().remove(&path);
         Ok(())
     }
@@ -544,7 +605,17 @@ impl Library {
 
     pub(crate) fn decrypt_trashed_for_export(&self, item: &Path, document: &Path, master: &MasterKey) -> Result<()> {
         let target = self.portable_trash_destination(item, document)?;
-        protected_file::disable_global(document, &self.history_folder(&target)?, master)
+        protected_file::disable_global(document, &self.history_folder(&target)?, master)?;
+        // 明文导出与直接解密保持一致：回收站里的文件也去掉 `.note`，并同步记录中的路径。
+        let plain = document.with_file_name(strip_note_suffix(file_name(document)).to_owned());
+        if plain != document {
+            move_new(document, &plain)?;
+            let record = item.join("item.json");
+            let mut entry: Trash = serde_json::from_slice(&fs::read(&record).map_err(message)?).map_err(message)?;
+            entry.path = plain_relative(&entry.path);
+            atomic_write(&record, &serde_json::to_vec(&entry).map_err(message)?, true)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn portable_trash_destination(&self, item: &Path, document: &Path) -> Result<PathBuf> {
@@ -558,8 +629,11 @@ impl Library {
     fn restore_document(&self, relative: &str, restore: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
         if self.is_vault() { return Err("此入口适用于普通资料库中的加密文件。".into()); }
         let path = self.resolve(relative)?;
+        let target = path.with_file_name(strip_note_suffix(file_name(&path)).to_owned());
+        if target != path && target.symlink_metadata().is_ok() { return Err("已有同名明文文件，无法取消加密。".into()); }
         let history = self.history_folder(&path)?;
         restore(&path, &history)?;
+        if target != path { move_new(&path, &target)?; }
         self.protected_files.borrow_mut().remove(&path);
         Ok(())
     }
@@ -630,9 +704,7 @@ impl Library {
 
     fn resolve(&self, relative: &str) -> Result<PathBuf> {
         let mut path = self.root.clone();
-        let embedded_db = Path::new(relative)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("sqlite"));
+        let embedded_db = kind(Path::new(relative), false) == "db";
         for part in Path::new(relative).components() {
             let Component::Normal(name) = part else {
                 return Err("无效的资料库路径。".into());
@@ -658,6 +730,11 @@ impl Library {
                 Err(error) => return Err(message(error)),
             }
         }
+        // 加密文件改名加 `.note` 后，历史记录/偏好里的旧路径仍然指向同一份密文。
+        if !path.exists() {
+            let noted = path.with_file_name(format!("{}.{}", file_name(&path), NOTE_SUFFIX));
+            if noted.is_file() && !is_link(&noted) { return Ok(noted); }
+        }
         Ok(path)
     }
 
@@ -672,7 +749,9 @@ impl Library {
 
     fn history_folder(&self, path: &Path) -> Result<PathBuf> {
         let base = self.private()?.join("history");
-        let folder = base.join(stamp(self.relative(path)?.as_bytes()));
+        // 加密后文件名多了 `.note`，历史桶仍沿用加密前的相对路径，取消加密时能原样取回。
+        let relative = plain_relative(&self.relative(path)?);
+        let folder = base.join(stamp(relative.as_bytes()));
         if is_link(&base) || is_link(&folder) { return Err("版本历史目录不可用。".into()); }
         Ok(folder)
     }
@@ -759,6 +838,28 @@ impl Library {
         Ok(())
     }
 
+    /// 旧版本或改名失败残留的密文仍以明文扩展名结尾；扫描时补上 `.note`，
+    /// 让磁盘上的密文始终带加密标记，避免被外部工具当作文档误改。
+    fn mark_encrypted(&self, path: &Path) -> PathBuf {
+        if has_note_suffix(file_name(path))
+            || is_link(path)
+            || !path.is_file()
+            || !protected_file::protected(path)
+            || !matches!(kind(path, false), "md" | "doc" | "board" | "db")
+        {
+            return path.to_owned();
+        }
+        let target = path.with_file_name(format!("{}.{}", file_name(path), NOTE_SUFFIX));
+        if target.symlink_metadata().is_ok() || move_new(path, &target).is_err() {
+            return path.to_owned();
+        }
+        let mut files = self.protected_files.borrow_mut();
+        if let Some(session) = files.remove(path) {
+            files.insert(target.clone(), session);
+        }
+        target
+    }
+
     fn scan(&self, folder: &Path, entries: &mut Vec<Entry>) -> Result<()> {
         for item in fs::read_dir(folder).map_err(message)? {
             let item = item.map_err(message)?;
@@ -777,6 +878,7 @@ impl Library {
             if resource.is_empty() {
                 continue;
             }
+            let path = if metadata.is_file() { self.mark_encrypted(&path) } else { path };
             let encrypted = matches!(resource, "md" | "doc" | "board" | "db") && protected_file::protected(&path);
             let locked = encrypted && !self.protected_files.borrow().contains_key(&path);
             let size = metadata.len();
@@ -874,7 +976,8 @@ impl Library {
             return Err("无法保存此 Markdown 附件。".into());
         }
         let name = valid_name(name)?;
-        let folder = path.with_extension("assets");
+        // 附件目录跟随显示名，加密前后的 `稿件.md` / `稿件.md.note` 共用同一目录。
+        let folder = path.with_file_name(format!("{}.assets", display_name(&path, false)));
         if is_link(&folder) {
             return Err("附件目录是链接，请选择其他文档。".into());
         }
@@ -1241,13 +1344,11 @@ impl Library {
         match action {
             "rename" => {
                 let name = valid_name(value)?;
-                let target = match path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .filter(|_| !path.is_dir())
-                {
-                    Some(ext) => path.with_file_name(format!("{name}.{ext}")),
-                    None => path.with_file_name(name),
+                let ext = if path.is_dir() { String::new() } else { source_extension(&path) };
+                let target = if ext.is_empty() {
+                    path.with_file_name(name)
+                } else {
+                    path.with_file_name(format!("{name}.{ext}"))
                 };
                 if target != path {
                     move_new(&path, &target)?;
@@ -1269,10 +1370,8 @@ impl Library {
                 if path.is_dir() {
                     return Err("请选择文件。".into());
                 }
-                let ext = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .ok_or("文件格式不可用。")?;
+                let ext = source_extension(&path);
+                if ext.is_empty() { return Err("文件格式不可用。".into()); }
                 let suffix = if action == "copy" {
                     "副本"
                 } else {
@@ -1664,6 +1763,31 @@ fn write_table_connection(connection: &mut Connection, table: &Table, check: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_marks_legacy_ciphertext_files_with_note_suffix() {
+        use crate::file_protection as config;
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("profile");
+        let root = sandbox.path().join("library");
+        config::create(&home, "测试密码七七abc").unwrap();
+        let master = config::password(&home, "测试密码七七abc").unwrap();
+        let library = Library::open(root.clone()).unwrap();
+        let plain = library.create("", "md", "旧加密文件").unwrap();
+        let path = library.resolve(&plain).unwrap();
+        let body = fs::read(&path).unwrap();
+        let content = protected_file::Content { text: String::from_utf8_lossy(&body).into_owned(), history: Vec::new() };
+        // 模拟旧版本：密文直接写在明文扩展名上。
+        protected_file::enable_global(&path, &body, &content, &master).unwrap();
+        assert!(path.is_file());
+        let listing = library.listing().unwrap();
+        let noted = note_relative(&plain);
+        assert!(root.join(&noted).is_file());
+        assert!(!path.exists());
+        let entry = listing.entries.iter().find(|entry| entry.name == "旧加密文件").unwrap();
+        assert_eq!(entry.path, noted);
+        assert!(entry.encrypted);
+    }
 
     #[test]
     fn sql_scopes_writes_and_rolls_back_failed_scripts() {

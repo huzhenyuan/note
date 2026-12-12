@@ -1073,17 +1073,19 @@ async function globalFileDialog(operation,path){
   if(operation!=="unlock"&&!await ready())return;
   const revision=operation==="encrypt"?(await invoke("read",{path})).revision:null;
   const labels={
-    encrypt:["加密此文件","在原路径加密正文和版本历史。","文件已在原位置加密。"],
+    encrypt:["加密此文件","正文和版本历史会被加密，文件名以 .note 结尾以防外部误改。","文件已加密。"],
     unlock:["解锁文件",("使用 "+AUTH_HINT+" 在此窗口打开文件。"),"文件已解锁。"],
-    decrypt:["取消加密","正文和版本历史将恢复为明文，路径保持原样。","已取消加密，版本历史已保留。"],
+    decrypt:["取消加密","正文和版本历史会恢复为明文，文件名去掉 .note 后缀。","已取消加密，版本历史已保留。"],
     migrate:["迁移旧版加密",("此旧文件还需要加密时设置的 PIN。迁移后可直接使用 "+AUTH_NAME+"。"),("文件已改用 "+AUTH_NAME+"。")]
   };
   const [title,help,success]=labels[operation];
   const oldPin=operation==="migrate"?passwordField("oldPin","旧文件 PIN",{pin:true}):"";
   form(title,'<p>'+esc(name(path))+' · '+esc(help)+'</p>'+oldPin,async data=>{
-    const remaining=await invoke("manage_file_protection",{relative:path,operation,revision,oldPin:data.get("oldPin")||null});
-    await reloadProtectedFile(path);
-    toast(remaining?"文件已加密，有 "+remaining+" 个旧明文历史副本未能移除。":success);
+    const result=await invoke("manage_file_protection",{relative:path,operation,revision,oldPin:data.get("oldPin")||null});
+    const next=result?.path||path;
+    migratePath(path,next);
+    await reloadProtectedFile(next);
+    toast(result?.remaining?"文件已加密，有 "+result.remaining+" 个旧明文历史副本未能移除。":success);
   },{confirm:("使用 "+AUTH_NAME),transaction:true});
 }
 

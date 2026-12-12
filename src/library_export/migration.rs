@@ -195,7 +195,15 @@ impl<'a> ZipImport<'a> {
             let Some(relative) = name.strip_prefix(LIBRARY) else { continue; };
             let relative = checked_name(if directory { relative.trim_end_matches('/') } else { relative })?;
             if !names.insert(relative.to_lowercase()) { return Err("备份中有重复文件路径。".into()); }
-            let path = root.join(relative);
+            // 备份清单里的路径是明文原名；还原密文时同样要补上 `.note` 标记。
+            // 回收站条目固定叫 `content`，不能改名，否则无法还原。
+            let noted = self.manifest.protected.contains_key(relative)
+                && trash_item(&root, Path::new(&relative)).is_none();
+            let path = if noted {
+                root.join(workspace::note_relative(&relative))
+            } else {
+                root.join(relative)
+            };
             if directory { fs::create_dir_all(&path).map_err(err)?; continue; }
             fs::create_dir_all(path.parent().ok_or("导入路径无效。")?).map_err(err)?;
             if let Some(protection) = self.manifest.protected.get(relative) {
@@ -243,6 +251,7 @@ fn read_limited(reader: impl Read, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
     use crate::file_protection;
+    use workspace::note_relative;
 
     #[test]
     fn encrypted_zip_moves_only_originally_protected_files_to_the_new_key() {
@@ -254,17 +263,18 @@ mod tests {
         let library = Library::open(sandbox.path().join("source")).unwrap();
         let plain = library.change("create:md", "", "普通文件").unwrap();
         fs::write(library.root.join(&plain), "Keep plaintext after import").unwrap();
-        let private = library.change("create:md", "", "机密笔记").unwrap();
-        fs::write(library.root.join(&private), "Original historical text").unwrap();
-        let document = library.read(&private).unwrap();
-        let revision = library.save(&private, "Current private text", &document.revision).unwrap();
-        library.encrypt_with_master(&private, &revision, &old_key).unwrap();
+        let plain_private = library.change("create:md", "", "机密笔记").unwrap();
+        fs::write(library.root.join(&plain_private), "Original historical text").unwrap();
+        let document = library.read(&plain_private).unwrap();
+        let revision = library.save(&plain_private, "Current private text", &document.revision).unwrap();
+        library.encrypt_with_master(&plain_private, &revision, &old_key).unwrap();
+        let private = note_relative(&plain_private);
         let cipher = fs::read(library.root.join(&private)).unwrap();
-        let db = library.change("create:db", "", "已回收的加密数据库").unwrap();
-        let db_path = library.root.join(&db);
-        let sqlite_image = fs::read(&db_path).unwrap();
-        let revision = library.read(&db).unwrap().revision;
-        library.encrypt_with_master(&db, &revision, &old_key).unwrap();
+        let plain_db = library.change("create:db", "", "已回收的加密数据库").unwrap();
+        let sqlite_image = fs::read(library.root.join(&plain_db)).unwrap();
+        let revision = library.read(&plain_db).unwrap().revision;
+        library.encrypt_with_master(&plain_db, &revision, &old_key).unwrap();
+        let db = note_relative(&plain_db);
         let trash = library.change("trash", &db, "").unwrap();
         let output = sandbox.path().join("portable.zip");
         let password = "测试-Note-ZIP-82";
@@ -301,6 +311,6 @@ mod tests {
         assert!(protected_file::protected(&root.join(&db)));
         restored.unlock_with_master(&db, &new_key).unwrap();
         restored.decrypt_with_master(&db, &new_key).unwrap();
-        assert_eq!(fs::read(root.join(db)).unwrap(), sqlite_image);
+        assert_eq!(fs::read(root.join(workspace::plain_relative(&db))).unwrap(), sqlite_image);
     }
 }

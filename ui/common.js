@@ -9,7 +9,7 @@ export const AUTH_HINT = IS_MAC ? "Touch ID 或 Mac 密码" : "Windows Hello";
 export const names = { folder:"文件夹", doc:"文档", md:"Markdown", board:"画板", db:"数据库", image:"图片" };
 export const parent = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 export const leaf = path => path.split("/").at(-1);
-export const stem = path => leaf(path).replace(/\.(md|xml|excalidraw|sqlite)$/i,"");
+export const stem = path => leaf(path).replace(/\.note$/i,"").replace(/\.(md|xml|excalidraw|sqlite)$/i,"");
 export const date = timestamp => timestamp ? new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"numeric",day:"numeric"}).format(timestamp) : "—";
 export const bytes = value => {
   let number = Number(value) || 0, unit = 0;

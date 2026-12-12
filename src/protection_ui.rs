@@ -2,8 +2,9 @@ use crate::{access::Access, app_data, workspace::Result, Session, NO_LIBRARY};
 use note::{
     file_protection,
     library_export::{self, ZipImport},
+    workspace,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
@@ -130,6 +131,13 @@ pub(crate) enum Operation {
     Migrate,
 }
 
+/// 加密/取消加密会重命名文件，命令需要把新路径交回前端以便刷新标签页。
+#[derive(Serialize)]
+pub(crate) struct ProtectionResult {
+    pub(crate) remaining: usize,
+    pub(crate) path: String,
+}
+
 #[tauri::command]
 pub(crate) async fn manage_file_protection(
     window: WebviewWindow,
@@ -137,7 +145,7 @@ pub(crate) async fn manage_file_protection(
     operation: Operation,
     revision: Option<String>,
     old_pin: Option<String>,
-) -> Result<usize> {
+) -> Result<ProtectionResult> {
     if window.label() != "main" {
         return Err("请从 Note 资料库窗口管理文件加密。".into());
     }
@@ -167,26 +175,35 @@ pub(crate) async fn manage_file_protection(
             Operation::Encrypt | Operation::Migrate => file_protection::provision_hello(&home)?,
             Operation::Unlock | Operation::Decrypt => file_protection::hello_master(&home)?,
         };
-        match operation {
-            Operation::Encrypt => library.encrypt_with_master(
-                &relative,
-                revision.as_deref().ok_or("文件版本不可用。")?,
-                &master,
-            ),
-            Operation::Unlock => library.unlock_with_master(&relative, &master).map(|()| 0),
-            Operation::Decrypt => library.decrypt_with_master(&relative, &master).map(|()| 0),
-            Operation::Migrate => library
-                .migrate_file_protection(
+        let (remaining, path) = match operation {
+            Operation::Encrypt => {
+                let remaining = library.encrypt_with_master(
+                    &relative,
+                    revision.as_deref().ok_or("文件版本不可用。")?,
+                    &master,
+                )?;
+                (remaining, workspace::note_relative(&relative))
+            }
+            Operation::Unlock => {
+                library.unlock_with_master(&relative, &master)?;
+                (0, relative)
+            }
+            Operation::Decrypt => {
+                library.decrypt_with_master(&relative, &master)?;
+                (0, workspace::plain_relative(&relative))
+            }
+            Operation::Migrate => {
+                library.migrate_file_protection(
                     &relative,
                     &home,
-                    old_pin
-                        .as_deref()
-                        .map(String::as_str)
+                    old_pin.as_deref().map(String::as_str)
                         .ok_or("请输入此旧文件加密时设置的 PIN。")?,
                     &master,
-                )
-                .map(|()| 0),
-        }
+                )?;
+                (0, workspace::note_relative(&relative))
+            }
+        };
+        Ok(ProtectionResult { remaining, path })
     })
     .await
     .map_err(|error| error.to_string())?
