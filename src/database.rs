@@ -1,3 +1,8 @@
+//! 数据库文件的物理层：SQLite 表 ⇄ `Book/Sheet/Field/Record`。
+//!
+//! - 每张用户表是独立物理表，业务列之外固定带 7 个系统列（id/_order/_created_at/...）
+//! - 表、字段与表的显示设置存在 `_tables`/`_fields`/`_meta`；`_views` 只在读旧库时用来迁移，保存后整表删除
+//! - 写入按结构快照对比（`apply_sheet`）：建表、加列、迁移一次算清，不做就地猜测式 UPDATE
 use crate::workspace::{stamp, Result};
 use rusqlite::{
     params, params_from_iter,

@@ -49,11 +49,11 @@ debug = 0
 
 # 仅用于 release：优先控制体积，同时保留 thin LTO 以获得可接受的编译速度。
 [profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 16
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 panic = "abort"
-strip = "symbols"
+strip = true
 debug = 0
 incremental = false
 overflow-checks = false

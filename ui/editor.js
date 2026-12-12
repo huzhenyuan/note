@@ -118,7 +118,7 @@ function normalized(value) {
   return value.replace(/\r\n?/g,"\n");
 }
 
-export function preserveMarkdownEnding(raw, next) {
+function preserveMarkdownEnding(raw, next) {
   const bom=raw.startsWith("\ufeff")?"\ufeff":"";
   const source=raw.slice(bom.length);
   const prev=normalized(source);
@@ -172,7 +172,7 @@ export function editorHtml(entry, draft, settings, comments) {
     (settings.comments?commentsHtml(comments):"")+'</article>';
 }
 
-export function commentsHtml(threads) {
+function commentsHtml(threads) {
   const authorLabel=author=>author?'<strong class="muted">'+esc(author)+'</strong> ':"";
   return '<section class="comments"><h2>全文评论</h2>'+threads.map(c=>'<div class="comment-box"><div class="comment-text">'+authorLabel(c.author)+esc(c.text)+'</div><div class="muted">'+(c.resolved?"已解决":"")+'</div>'+
     c.replies.map(reply=>'<div class="comment-text">↳ '+(typeof reply==="string"?esc(reply):authorLabel(reply.author)+esc(reply.text))+'</div>').join("")+

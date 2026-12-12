@@ -1,3 +1,12 @@
+//! 资料库的唯一入口：一个文件夹 = 一个资料库。
+//!
+//! 职责边界：
+//! - 磁盘树与单个文档读写（`scan`/`listing`/`read`/`save`）
+//! - 保存即产生版本历史（`.note-tauri/history/<路径哈希>/<毫秒>-<随机>`），再由 `history_retention` 裁剪
+//! - 加密文件与加密资料库只在这里调度，容器格式在 `protected_file` / `vault`
+//! - 数据库文件的 SQL 入口在 `database_sql`，这里只负责交出解压后的连接
+//!
+//! 约定：对外路径一律是相对资料库根的 `/` 分隔路径，绝对路径只出现在 `resolve`/`relative` 内部。
 use quick_xml::{events::Event, Reader};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};

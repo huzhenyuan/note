@@ -1,3 +1,11 @@
+/* 数据库编辑器：一张表 = 一块网格 + 右侧两个抽屉（字段 / 记录详情）。
+ *
+ * 分工：
+ * - 本文件只管交互与渲染；类型、公式、筛选、CSV、模板都在 `database-model.js`
+ * - 唯一的结构入口是字段抽屉；首列是主字段，禁止删除或隐藏
+ * - 所有改动走 `change()`（记 undo 栈并通知外层保存），不要改完 `book` 自行保存
+ * - 视图状态存在 `draft.db`，随文件持久化（当前表、滚动、选中）
+ */
 import {$,$$,esc,icon} from "./common.js";
 import {fieldTypes,calculated,numerics,palette,dbId,newField,newSheet,newRecord,parseCell,computedValue,recalculate,displayCell,conditionNames,condition,filteredRecords,parseDelimited,formatDelimited,formatMarkdownTable,templates,buildSheet,uniqueName,copySheet,typeGroups,fieldHints} from "./database-model.js";
 

@@ -1,6 +1,6 @@
 import {button,iconButton,esc,date,names,bytes,AUTH_NAME,AUTH_SYSTEM,IS_MAC} from "./common.js";
 
-export const settingsSections=["通用","外观","编辑","Agent","快捷键","同步","网络和隐私","回收站","关于"];
+const settingsSections=["通用","外观","编辑","Agent","快捷键","同步","网络和隐私","回收站","关于"];
 export const editableShortcuts=[
   ["n","快捷新建","Ctrl+N"],["o","打开 Markdown 文件","Ctrl+O"],["t","新建标签页","Ctrl+T"],["w","关闭标签页","Ctrl+W"],
   ["shift:t","重新打开已关闭标签页","Ctrl+Shift+T"],["j","搜索文档","Ctrl+J"],["f","查找","Ctrl+F"],

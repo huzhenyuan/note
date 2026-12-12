@@ -1,3 +1,8 @@
+//! 加密资料库：整棵目录树在内存里解密，磁盘上只有一个不透明容器。
+//!
+//! 与 `protected_file`（单文件）的区别：这里维护虚拟节点树，路径、大小、修改时间都加密在容器内，
+//! 打开后不落任何明文临时文件；`Library` 通过 `vault::read`/`write` 访问它。
+//! PIN 用 Argon2id 派生，恢复码是 32 字节随机数；失败计数与锁定策略集中在本文件。
 use crate::{credentials, workspace::{self, Entry, Hit, Listing, Result, Snapshot, Trash}};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};

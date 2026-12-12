@@ -1,3 +1,9 @@
+//! 单文件加密容器（魔数 `NOTEF002`）。
+//!
+//! 布局：112 字节头（魔数 + 文件 ID + 配置 ID + 72 字节密钥槽）+ XChaCha20-Poly1305 密文体。
+//! 密钥来自设备秘密或 PIN/恢复码派生的主密钥；AAD 绑定文件 ID 与用途，防止密文被整段搬走。
+//! 版本历史装在同一密文体里，所以加密文件不会在 `.note-tauri/history` 留下明文。
+//! 资料库级加密不在这里，见 `vault`。
 use crate::{
     credentials,
     file_protection::MasterKey,

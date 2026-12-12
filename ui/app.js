@@ -1,3 +1,14 @@
+/* 应用外壳：全局状态的唯一持有者。
+ *
+ * 分层约定：
+ * - 状态：`state`（导航/标签/偏好）与 `state.drafts`（每个文档的内存副本）
+ * - 纯渲染：`render` 与 `views.js`，不发请求、不改状态
+ * - 文档生命周期：`load / mark / flush / saveCurrent`，是改写草稿的唯一通道
+ * - 大编辑器（Markdown / 白板 / 数据库 / Agent）由各自 `mountXxx` 挂载，通过 `actions` 回传，不直接碰 `state`
+ * - 事件入口：`handle`（点击与动作）和 `editEvent`（编辑区按键），只做分发
+ *
+ * 新增功能优先放进对应的 `mountXxx`，不要把业务逻辑塞回本文件。
+ */
 import { $, $$, esc, button, iconButton, menuRow, divider, names, icon, parent, stem, date, uid, bytes, AUTH_NAME, AUTH_HINT, IS_MAC } from "./common.js";
 import { sidebar, chrome, folderHtml, SETTINGS, children, resourceIcon, agentToggle, outlineToggle } from "./views.js";
 import {settingsSidebar,settingsContent,editableShortcuts,showShortcut} from "./settings.js";
@@ -988,7 +999,7 @@ function contextMenu(path,rect,fromTree=false) {
   pop(rows,rect);
 }
 
-function viewsMenu(rect) {
+function layoutMenu(rect) {
   const mark=(active,k)=>active===k?"✓ ":"";
   pop(["grid","list","masonry"].map(key=>menuRow("view",mark(state.prefs.view,key)+labels[key],key)).join("")+divider+
     ["manual","recent","modified","created","title","type"].map(key=>menuRow("sort",mark(state.prefs.sort,key)+labels[key],key)).join("")+divider+
@@ -1702,7 +1713,7 @@ async function handle(action,value,control,event) {
       break;
     }
     case "context":contextMenu(value,rect,Boolean(control.closest(".tree-line")));break;
-    case "views":viewsMenu(rect);break;
+    case "views":layoutMenu(rect);break;
     case "view":case "sort":
       closeMenu();state.prefs[action]=value;savePrefs();render();break;
     case "descending":case "folder-first": {
